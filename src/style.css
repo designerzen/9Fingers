@@ -547,3 +547,11 @@ input[type='range'] {
   font-size: 11px;
   color: var(--muted);
 }
+.fit-controls { margin-top: 12px; }
+.fit-controls input { width: 100%; min-width: 0; }
+#diagnostics { text-align: center; color: #b6cadf; font: 12px/1.7 monospace; }
+#wipe { width: 100%; cursor: ew-resize; }
+[hidden] { display: none !important; }
+.canvas-box { min-width: 0; }
+#view-mode-group { flex-wrap: wrap; }
+.canvas-box canvas.wipe { touch-action: none; cursor: ew-resize; }

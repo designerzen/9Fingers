@@ -1,4 +1,6 @@
+/// <reference types="vite/client" />
 import './style.css';
+import { measure, rasterize } from './engine/quality';
 import type {
   BackdropMode,
   CompressionStats,
@@ -37,7 +39,7 @@ import {
 import { renderVectorFrame } from './engine/renderer';
 import type { SegmentedFrame } from './engine/segmentation';
 
-type ViewMode = 'vector' | 'split' | 'mask';
+type ViewMode = 'vector' | 'split' | 'mask' | 'wipe' | 'error';
 
 interface AppState {
   settings: PipelineSettings;
@@ -174,7 +176,7 @@ appRoot.innerHTML = `
               <option value="10">10 fps (Classic)</option>
               <option value="12" selected>12 fps (9 Fingers)</option>
               <option value="15">15 fps (Crisp)</option>
-              <option value="24">24 fps (Cinema)</option>
+              <option value="20">20 fps</option><option value="30">30 fps</option><option value="24">24 fps (Cinema)</option>
             </select>
           </div>
           <div class="field">
@@ -184,10 +186,10 @@ appRoot.innerHTML = `
             </div>
             <select id="sel-res">
               <option value="240">240px (Ultra-Tiny)</option>
-              <option value="320" selected>320px (Balanced)</option>
+              <option value="256">256px</option><option value="320" selected>320px (Balanced)</option>
               <option value="420">420px (Crisp)</option>
               <option value="512">512px (Fine HD)</option>
-            </select>
+            <option value="640">640px</option><option value="1280">1280px</option></select>
           </div>
         </div>
       </section>
@@ -196,6 +198,14 @@ appRoot.innerHTML = `
       <section class="card">
         <div class="card-title"><span>2. Quick Style Presets</span></div>
         <div id="preset-grid" class="preset-grid"></div>
+        <div class="grid-2 fit-controls">
+          <div class="field"><label for="refine">Refinement</label>
+            <select id="refine"><option value="0">Off</option><option value="1">1 pass</option><option value="2">2 passes</option><option value="3">3 passes</option></select>
+          </div>
+          <div class="field"><label for="budget">Target KiB · 0 off</label>
+            <input id="budget" type="number" min="0" step="1" value="0">
+          </div>
+        </div>
       </section>
 
       <!-- Segmentation -->
@@ -230,7 +240,7 @@ appRoot.innerHTML = `
             <label for="rng-bands">Colors / Bands</label>
             <span id="val-bands" class="val">8</span>
           </div>
-          <input id="rng-bands" type="range" min="1" max="12" step="1" value="8" />
+          <input id="rng-bands" type="range" min="1" max="64" step="1" value="8" />
         </div>
         <div class="field">
           <div class="field-row">
@@ -311,7 +321,9 @@ appRoot.innerHTML = `
         <div class="btn-group" id="view-mode-group">
           <button data-view="vector">Vector Only</button>
           <button data-view="split" class="active">Source | Vector</button>
-          <button data-view="mask">Mask Debug</button>
+          <button data-view="wipe">Compare</button>
+          <button data-view="error">Error map</button>
+          <button data-view="mask">Mask</button>
         </div>
         <div class="btn-group">
           <button id="tog-interp" class="active" title="Interpolate vertices at 60fps between vector keyframes">60fps Morph</button>
@@ -342,6 +354,10 @@ appRoot.innerHTML = `
         </div>
       </div>
 
+      <div id="diagnostics" hidden>
+        <input id="wipe" type="range" min="0" max="100" value="50" aria-label="Source and vector dividing line">
+        <output id="quality" title="Measured on the current polygon keyframe before display effects. Lower RGB error and static pixel changes are better."></output>
+      </div>
       <div class="playback-bar">
         <button id="btn-play">⏸ Pause</button>
         <input id="scrubber" class="scrubber" type="range" min="0" max="100" step="0.05" value="0" />
@@ -493,6 +509,21 @@ const el = {
   btnExpVideo: document.getElementById('btn-exp-video') as HTMLButtonElement,
 };
 
+const refinement = document.querySelector<HTMLSelectElement>('#refine')!;
+const budget = document.querySelector<HTMLInputElement>('#budget')!;
+const wipe = document.querySelector<HTMLInputElement>('#wipe')!;
+const diagnostics = document.querySelector<HTMLDivElement>('#diagnostics')!;
+const quality = document.querySelector<HTMLOutputElement>('#quality')!;
+refinement.onchange=()=>{state.settings.refinement=Number(refinement.value);};
+budget.oninput=()=>{state.settings.targetKB=Math.max(0,Number(budget.value)||0);};
+function moveDivider(e:PointerEvent) {
+  if(state.viewMode!=='wipe'||!(e.buttons&1)) return;
+  el.canvasVector.setPointerCapture(e.pointerId);
+  const rect=el.canvasVector.getBoundingClientRect();
+  wipe.value=String(100*(e.clientX-rect.left)/rect.width);
+}
+el.canvasVector.addEventListener('pointerdown',moveDivider);
+el.canvasVector.addEventListener('pointermove',moveDivider);
 const srcCtx = el.canvasSource.getContext('2d')!;
 const vecCtx = el.canvasVector.getContext('2d')!;
 const offscreenMaskCanvas = document.createElement('canvas');
@@ -506,12 +537,13 @@ for (const preset of STUDIO_PRESETS) {
   btn.className = 'preset-btn';
   btn.innerHTML = `<span>${preset.name}</span><small>${preset.tagline}</small>`;
   btn.addEventListener('click', () => {
-    Object.assign(state.settings, preset.patch);
+    Object.assign(state.settings, {engine:'trace',refinement:0,targetKB:preset.id==='floppy'?880:0}, preset.patch);
+    for(const child of el.presetGrid.children) child.classList.toggle('active',child===btn);
     const pal = getPalettePreset(state.settings.paletteId);
     state.backdrop = pal.backdrop;
     const isSilhouette = state.settings.bands === 1;
     state.motionTrails = isSilhouette;
-    state.smoothCurves = isSilhouette;
+    state.smoothCurves = isSilhouette || state.settings.engine==='illustration';
     el.togTrails.classList.toggle('active', state.motionTrails);
     el.togCurves.classList.toggle('active', state.smoothCurves);
     syncControlsFromState();
@@ -547,6 +579,11 @@ function updateAspectMatchedDimensions() {
 function syncControlsFromState() {
   updateAspectMatchedDimensions();
   const s = state.settings;
+  refinement.value=String(s.refinement??0);
+  budget.value=String(s.targetKB??0);
+  el.rngBands.max=String(s.segmentation==='cel-bands'?6:s.segmentation==='ai-webgpu'?63:64);
+  el.rngBands.min=String(s.segmentation==='color-cel'||s.segmentation==='cel-bands'?2:1);
+  el.rngBands.disabled=s.engine==='layered';
   el.inpStart.value = String(s.startTime);
   el.inpDur.value = String(s.duration);
   el.selFps.value = String(s.fps);
@@ -608,10 +645,11 @@ function updateStatsUI() {
     return;
   }
 
-  el.statSize.textContent = formatBytes(st.binaryCompressedBytes);
+  const target=state.settings.targetKB;
+  el.statSize.textContent = formatBytes(st.binaryCompressedBytes) + (target ? (st.binaryCompressedBytes>target*1024?' · over target':' · within target'):'');
   el.statRawBin.textContent = `Raw .9f: ${formatBytes(st.binaryUncompressedBytes)}`;
   el.statBps.textContent = `${(st.bytesPerSecond / 1024).toFixed(2)} KB/s`;
-  el.statRatio.textContent = `${st.ratioVsRawSvg.toFixed(1)}× smaller than ${formatBytes(st.rawSvgBytes)} SVGs`;
+  el.statRatio.textContent = `${st.ratioVsRawSvg.toFixed(1)}× vs estimated ${formatBytes(st.rawSvgBytes)} SVGs`;
   el.statFloppy.textContent = formatDuration(st.amigaFloppySeconds);
   el.statVerts.textContent = `${Math.round(st.avgVerticesPerFrame)} verts/f`;
   el.statSpeed.textContent = `${st.frameCount} frames in ${Math.round(state.lastElapsedMs)} ms`;
@@ -633,22 +671,27 @@ async function processCurrentSource(forceExtract = false) {
   el.btnProcess.disabled = true;
 
   updateAspectMatchedDimensions();
-  const s = state.settings;
+  const s = {...state.settings};
   const extractKey = `${state.sourceInfo.kind}|${state.sourceInfo.name}|${s.startTime}|${s.duration}|${s.fps}|${s.width}x${s.height}`;
 
   try {
     setProgress(true, 'Preparing frames…', 0.05);
 
+    const seconds=state.sourceInfo.kind==='synthetic'?s.duration:Math.min(s.duration,Math.max(0,state.sourceInfo.duration-s.startTime));
+    if(state.sourceInfo.kind!=='image' && s.width*s.height*s.fps*seconds>65_000_000) {
+      throw Error('Clip exceeds the in-memory preview budget. Shorten the duration or reduce grid size or FPS.');
+    }
+    let extracted=state.extractedFrames;
     if (forceExtract || extractKey !== lastExtractKey || state.extractedFrames.length === 0) {
       if (state.sourceInfo.kind === 'synthetic') {
-        state.extractedFrames = generateSyntheticDancerFrames({
+        extracted = generateSyntheticDancerFrames({
           duration: s.duration,
           fps: s.fps,
           width: s.width,
           height: s.height,
         });
       } else if (state.sourceInfo.kind === 'video' && state.loadedVideo) {
-        state.extractedFrames = await extractVideoFrames(
+        extracted = await extractVideoFrames(
           state.loadedVideo,
           {
             startTime: s.startTime,
@@ -661,26 +704,26 @@ async function processCurrentSource(forceExtract = false) {
           ac.signal,
         );
       } else if (state.sourceInfo.kind === 'image' && state.loadedImageUrl) {
-        state.extractedFrames = await extractImageFrames(state.loadedImageUrl, s.width, s.height);
+        extracted = await extractImageFrames(state.loadedImageUrl, s.width, s.height);
       }
-      lastExtractKey = extractKey;
+      ac.signal.throwIfAborted();
     }
 
-    // Resize display canvases cleanly while keeping exact aspect ratio!
-    const displayScale = Math.max(2, Math.floor(640 / Math.max(s.width, s.height)));
-    el.canvasVector.width = s.width * displayScale;
-    el.canvasVector.height = s.height * displayScale;
-    el.canvasSource.width = s.width * displayScale;
-    el.canvasSource.height = s.height * displayScale;
-
     const output = await runVectorPipeline(
-      state.extractedFrames,
+      extracted,
       s,
       (stage, p, detail) => setProgress(true, stage, 0.35 + p * 0.65, detail),
       ac.signal,
     );
 
+    ac.signal.throwIfAborted();
+    const scale=Math.max(1, Math.ceil(800/Math.max(s.width,s.height)));
+    el.canvasVector.width=el.canvasSource.width=s.width*scale;
+    el.canvasVector.height=el.canvasSource.height=s.height*scale;
+    state.extractedFrames=extracted;
+    lastExtractKey=extractKey;
     state.movie = output.movie;
+    updateViewModeUI();
     state.segmentedFrames = output.segmented;
     state.sourcePalette = output.sourcePalette;
     state.stats = output.stats;
@@ -692,6 +735,7 @@ async function processCurrentSource(forceExtract = false) {
     updateStatsUI();
     setProgress(false);
   } catch (err) {
+    if (ac!==state.abortController) return;
     if ((err as Error).name !== 'AbortError') {
       console.error(err);
       setProgress(true, 'Error', 1, (err as Error).message || String(err));
@@ -700,8 +744,7 @@ async function processCurrentSource(forceExtract = false) {
       setProgress(false);
     }
   } finally {
-    state.busy = false;
-    el.btnProcess.disabled = false;
+    if(ac===state.abortController){ state.busy = false; el.btnProcess.disabled = false; }
   }
 }
 
@@ -721,6 +764,7 @@ async function handleFile(file: File) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const movie = await decode9F(bytes);
     const { stats, compressedBinary } = await computeCompressionStats(movie);
+    state.sourcePalette=movie.palette.slice();
     state.movie = movie;
     state.stats = stats;
     state.compressedBinary = compressedBinary;
@@ -764,7 +808,7 @@ async function handleFile(file: File) {
     state.loadedImageUrl = null;
     state.sourceInfo = handle.info;
     state.settings.startTime = 0;
-    state.settings.duration = Math.min(5, Math.max(1, Math.floor(handle.info.duration)));
+    state.settings.duration = Math.min(state.settings.maxDimension>=1280?1:5, Math.max(1, Math.floor(handle.info.duration)));
     syncControlsFromState();
     await processCurrentSource(true);
   } catch (err) {
@@ -787,7 +831,7 @@ async function loadLocalInputFile(filename: string) {
     state.loadedImageUrl = null;
     state.sourceInfo = handle.info;
     state.settings.startTime = 0;
-    state.settings.duration = Math.min(4, Math.max(1, Math.floor(handle.info.duration)));
+    state.settings.duration = Math.min(state.settings.maxDimension>=1280?1:4, Math.max(1, Math.floor(handle.info.duration)));
   }
   syncControlsFromState();
   await processCurrentSource(true);
@@ -795,6 +839,7 @@ async function loadLocalInputFile(filename: string) {
 
 // Check for local ./input/ files exposed by vite.config.ts dev middleware
 async function discoverLocalInputs() {
+  if(!import.meta.env.DEV) return;
   try {
     const res = await fetch('/local-input/list.json');
     if (!res.ok) return;
@@ -870,7 +915,10 @@ el.selRes.addEventListener('change', () => {
 });
 
 el.selSeg.addEventListener('change', () => {
+  state.settings.engine='trace';
+  for(const child of el.presetGrid.children) child.classList.remove('active');
   state.settings.segmentation = el.selSeg.value as SegmentationMode;
+  state.settings.bands=Math.min(state.settings.segmentation==='cel-bands'?6:state.settings.segmentation==='ai-webgpu'?63:64,state.settings.bands);
   if (state.settings.segmentation === 'color-cel' && state.settings.bands < 4) {
     state.settings.bands = 8;
   } else if (state.settings.segmentation === 'cel-bands' && state.settings.bands < 2) {
@@ -950,8 +998,12 @@ function updateViewModeUI() {
     btn.classList.toggle('active', btn.dataset.view === state.viewMode);
   }
   const hasSource = state.extractedFrames.length > 0;
-  el.boxSource.style.display = state.viewMode === 'vector' || !hasSource ? 'none' : 'flex';
-  el.lblSource.textContent = state.viewMode === 'mask' ? 'Segmented Mask / Bands' : 'Source Frame';
+  for (const btn of el.viewModeGroup.querySelectorAll('button')) btn.disabled=!hasSource && btn.dataset.view!=='vector';
+  diagnostics.hidden=!hasSource || !['wipe','error'].includes(state.viewMode);
+  wipe.hidden=state.viewMode!=='wipe';
+  el.canvasVector.classList.toggle('wipe',!wipe.hidden);
+  el.boxSource.style.display = ['vector','wipe'].includes(state.viewMode) || !hasSource ? 'none' : 'flex';
+  el.lblSource.textContent = state.viewMode === 'error' ? 'RGB error · brighter means larger' : state.viewMode === 'mask' ? 'Segmented Mask / Bands' : 'Source Frame';
 }
 
 el.viewModeGroup.addEventListener('click', (e) => {
@@ -1078,6 +1130,9 @@ el.btnExpVideo.addEventListener('click', async () => {
 // ============================================================================
 let lastRaf = performance.now();
 
+let measuredFrame=-1;
+let measuredPalette:string[]=[];
+let heatmap:ImageData;
 function renderLoop(now: number) {
   const dt = Math.min(0.1, (now - lastRaf) / 1000);
   lastRaf = now;
@@ -1089,8 +1144,9 @@ function renderLoop(now: number) {
       el.scrubber.value = state.frameFloat.toFixed(2);
     }
 
-    const { contourCount, vertexCount } = renderVectorFrame(vecCtx, state.movie, state.frameFloat, {
-      interpolate: state.interpolate,
+    const comparing=!diagnostics.hidden;
+    const { contourCount, vertexCount } = renderVectorFrame(vecCtx, state.movie, comparing?Math.floor(state.frameFloat):state.frameFloat, {
+      interpolate: !comparing && state.interpolate,
       smoothCurves: state.smoothCurves,
       wireframe: state.wireframe,
       showVertices: state.showVertices,
@@ -1103,7 +1159,7 @@ function renderLoop(now: number) {
     const curSec = state.frameFloat / Math.max(1, state.movie.fps);
     const totSec = count / Math.max(1, state.movie.fps);
     el.timecode.textContent = `${curSec.toFixed(2)}s / ${totSec.toFixed(2)}s`;
-    el.lblVector.textContent = `Vector (${contourCount} contours · ${vertexCount} verts${state.interpolate ? ' · 60fps morph' : ''})`;
+    el.lblVector.textContent = `Vector (${contourCount} contours · ${vertexCount} verts${state.interpolate && !comparing ? ' · 60fps morph' : ''})`;
 
     // Render left source / mask panel if visible
     const frameIdx = Math.floor(state.frameFloat) % count;
@@ -1112,7 +1168,24 @@ function renderLoop(now: number) {
       offscreenMaskCanvas.width = ext.imageData.width;
       offscreenMaskCanvas.height = ext.imageData.height;
 
-      if (state.viewMode === 'mask' && state.segmentedFrames[frameIdx]) {
+      if(comparing && (measuredFrame!==frameIdx || measuredPalette!==state.movie.palette)) {
+        measuredFrame=frameIdx;
+        measuredPalette=state.movie.palette;
+        const {width:w,height:h,frames,palette}=state.movie;
+        const previous=frameIdx>0 ? {source:state.extractedFrames[frameIdx-1].imageData.data,
+          labels:rasterize(frames[frameIdx-1].contours,w,h)} : undefined;
+        const m=measure(ext.imageData.data,rasterize(frames[frameIdx].contours,w,h),palette,w,previous);
+        const pct=(v:number|null)=>v===null?'—':(v*100).toFixed(1)+'%';
+        quality.value='Keyframe '+(frameIdx+1)+' · RGB RMSE '+m.rmse.toFixed(1)+' / 255 · Edges retained '+pct(m.edgeRecall)+' · Static pixels changed '+pct(m.flicker);
+        heatmap=new ImageData(w,h);
+        m.heat.forEach((v,i)=>{
+          heatmap.data[4*i]=v*4; heatmap.data[4*i+1]=v*3-100;
+          heatmap.data[4*i+2]=v; heatmap.data[4*i+3]=255;
+        });
+      }
+      if(state.viewMode==='error') {
+        offscreenMaskCtx.putImageData(heatmap,0,0);
+      } else if (state.viewMode === 'mask' && state.segmentedFrames[frameIdx]) {
         const seg = state.segmentedFrames[frameIdx];
         const img = offscreenMaskCtx.createImageData(seg.width, seg.height);
         const pal = state.movie.palette;
@@ -1133,6 +1206,14 @@ function renderLoop(now: number) {
         offscreenMaskCtx.putImageData(ext.imageData, 0, 0);
       }
 
+      if(state.viewMode==='wipe') {
+        const {width,height}=el.canvasVector;
+        const x=width*Number(wipe.value)/100;
+        vecCtx.save();vecCtx.beginPath();vecCtx.rect(0,0,x,height);vecCtx.clip();
+        vecCtx.drawImage(offscreenMaskCanvas,0,0,width,height);vecCtx.restore();
+        vecCtx.fillStyle='#fff';vecCtx.fillRect(x,0,2,height);
+        el.lblVector.textContent='Source  /  Vector · drag the slider below';
+      }
       srcCtx.imageSmoothingEnabled = false;
       srcCtx.drawImage(offscreenMaskCanvas, 0, 0, el.canvasSource.width, el.canvasSource.height);
     }

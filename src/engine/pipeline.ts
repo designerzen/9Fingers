@@ -7,7 +7,8 @@ import type {
 } from './types';
 import { expandPaletteColors, getPalettePreset } from './palettes';
 import { segmentFrames, type SegmentedFrame } from './segmentation';
-import { vectorizeSegmentedFrame } from './vectorizer';
+import { refine } from './quality';
+import { fitTriangles } from './triangles';
 import { trackAndStabilizeFrames } from './continuity';
 import { computeCompressionStats } from './codec';
 
@@ -72,33 +73,54 @@ export async function runVectorPipeline(
   // 1. Segment frames & learn global source palette
   const { frames: segmented, sourcePalette } = await segmentFrames(extracted, settings, onProgress, signal);
 
-  // 2. Vectorize each segmented frame into clean polygons (+ holes)
-  const rawVectorFrames = segmented.map((seg, idx) => {
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const contours = vectorizeSegmentedFrame(seg, settings);
-    onProgress?.('Tracing polygons', (idx + 1) / segmented.length, `Frame ${idx + 1} / ${segmented.length}`);
-    return { index: seg.index, time: seg.time, contours };
-  });
-
-  // 3. Temporal continuity tracking & vertex alignment
-  onProgress?.('Aligning temporal continuity', 0.5, 'Matching contours & vertices across frames…');
-  const trackedFrames = trackAndStabilizeFrames(rawVectorFrames, settings);
-
-  // 4. Assemble VectorMovie with resolved palette (true source colors or stylized Amiga ramp)
   const palette = resolveMoviePalette(sourcePalette, settings.paletteId);
-  const movie: VectorMovie = {
-    version: 1,
-    width: settings.width,
-    height: settings.height,
-    fps: settings.fps,
-    palette,
-    quantScale: 1,
-    frames: trackedFrames,
-  };
-
-  // 5. Encode compressed .9f binary & gather telemetry
-  onProgress?.('Compressing .9f vector stream', 0.9, 'Delta-encoding + gzip…');
-  const { stats, compressedBinary } = await computeCompressionStats(movie);
+  const budget = (settings.targetKB ?? 0) * 1024;
+  async function attempt(level: number) {
+    const options = {
+      ...settings,
+      refinement: level ? 0 : settings.refinement,
+      simplifyEpsilon: settings.simplifyEpsilon * 1.55 ** level,
+      minArea: settings.minArea * 3 ** level,
+    };
+    const raw = [];
+    for (const [i, seg] of segmented.entries()) {
+      signal?.throwIfAborted();
+      const image = extracted[i].imageData;
+      const contours =
+        settings.engine === 'triangles'
+          ? await fitTriangles(image, sourcePalette, settings.refinement ?? 1, 12000 * 5 ** level)
+          : refine(seg, options, image.data, sourcePalette);
+      raw.push({ index: seg.index, time: seg.time, contours });
+      onProgress?.(
+        level ? 'Fitting size target' : 'Fitting polygons',
+        (i + 1) / segmented.length,
+        'Frame ' + (i + 1) + ' / ' + segmented.length,
+      );
+      if (typeof window !== 'undefined' && i % 3 === 0)
+        await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    signal?.throwIfAborted();
+    onProgress?.('Tracking motion', 0.9);
+    const frames = trackAndStabilizeFrames(raw, options, extracted);
+    const movie: VectorMovie = {
+      version: 2,
+      width: settings.width,
+      height: settings.height,
+      fps: settings.fps,
+      palette,
+      quantScale: 1,
+      frames,
+    };
+    return { movie, ...(await computeCompressionStats(movie)) };
+  }
+  let result = await attempt(0);
+  const hadShapes = result.stats.totalContours > 0;
+  for (let level = 1; budget && result.compressedBinary.length > budget && level <= 5; level++) {
+    const next = await attempt(level);
+    if (hadShapes && !next.stats.totalContours) break;
+    if (next.compressedBinary.length < result.compressedBinary.length) result = next;
+  }
+  const { movie, stats, compressedBinary } = result;
   const elapsedMs = performance.now() - t0;
 
   onProgress?.('Done', 1, `${Math.round(elapsedMs)} ms`);

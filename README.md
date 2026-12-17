@@ -8,8 +8,8 @@ Turn any video or image into ultra-compressed, 60fps continuously morphing vecto
 
 - **100% Client-Side (Vite + TypeScript + WebGPU):** No Nuxt 2 / Koa / FFmpeg server needed.
 - **In-Browser WebGPU AI Rotoscoping:** Uses `@huggingface/transformers` (`Xenova/modnet` & `briaai/RMBG-1.4`) on WebGPU (with automatic WASM fallback), plus instant zero-download **Luma Silhouette**, **Multi-Band Cel**, and **Background Difference Key** modes.
-- **Exact Marching Squares + Temporal Continuity:** Extracts clean polygons with interior holes (`evenodd` parity fill—matching the Amiga Blitter!), matches contours across frames, locks vertex counts, and solves optimal cyclic vertex alignment so shapes morph smoothly at 60 FPS without twisting or flickering.
-- **Ultra-Compressed `.9f` Binary Vector Codec (`9FV1` / `9FGZ`):** Quantized integer grid, 4-bit indexed Amiga palettes, spatial ZigZag-LEB128 perimeter deltas on I-frames, **temporal vertex deltas on P-frames**, and native `CompressionStream('gzip')`—typically **10×–30× smaller** than frame-by-frame SVGs.
+- **Motion tracking** uses local block matching, contour overlap and cyclic vertex alignment. You can lock vertex counts for silhouettes.
+- **Vector compression** writes `9FV2` with up to 64 colours, static track references, spatial and temporal deltas, and optional gzip wrapping. This studio also reads `9FV1`. Older players need updating to open new movies.
 - **Mediabunny WebCodecs Import & Offline Video Export:** Demuxes & decodes MP4, MOV, WebM, MKV, and MPEG-TS frame-accurately via `mediabunny` (`CanvasSink`), and exports crisp upscaled 30/60fps **MP4 (H.264/HEVC/AV1)**, **WebM (VP9/AV1, including transparent alpha)**, and **MOV** videos faster than realtime (`CanvasSource` + `BufferTarget`).
 - **Multiple Vector Exports:**
   - `.9f` binary stream (drag & drop right back into the studio to play)
@@ -27,6 +27,17 @@ npm run dev
 ```
 
 Open the local Vite URL in Chrome or Edge (WebGPU-enabled for AI cutout mode). Any video/image placed in `./input/` (such as `input/test.mp4`) automatically appears as a one-click load button in the top bar during `npm run dev`.
+
+## Choosing a look
+
+Start with the default 12-colour trace. **Compare** lets you drag across the image. **Error map** highlights the largest RGB differences. Both views compare integer keyframes. Metrics use the polygon fills before strokes, curves, trails and other display effects.
+
+- **Faithful** uses a 640px grid and two refinement passes. **Ultra** uses 1280px and sets the clip length to one second. The studio holds frames in memory and limits a run to 65 million input pixels.
+- **Classic** uses eight colours. **Floppy** uses four colours and targets 880 KiB. Set **Target KiB** to zero to disable the target. Up to five retries trade detail for a smaller compressed stream. The size readout flags missed targets.
+- **Primitive** tests diagonal splits and mutated subdivisions against source pixels. WebGPU calculates colour sums when available, with a CPU fallback.
+- **Illustration** rounds traced outlines. **Layered** downloads a segmentation model and reserves ten colours for the subject and six for the background. The 9 Fingers presets isolate silhouettes.
+
+RGB RMSE measures reconstruction error on a 0–255 scale. Edges retained counts source neighbour pairs with summed RGB differences over 90 that cross a reconstructed colour boundary. Static pixels changed counts label changes where the summed source difference between frames is below 12. Compare settings on the same grid and clip.
 
 ## Scripts
 

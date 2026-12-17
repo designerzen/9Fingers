@@ -55,7 +55,7 @@ export function alignPolygonRotation(prev: Point[], curr: Point[]): Point[] {
 
   for (let shift = 0; shift < n; shift++) {
     let cost = 0;
-    for (let i = 0; i < n; i++) {
+    for (let i = 0; i < n; i += Math.ceil(n / 96)) {
       const a = prev[i];
       const b = curr[(i + shift) % n];
       const dx = a.x - b.x;
@@ -102,6 +102,7 @@ function canonicalizeStart(pts: Point[]): Point[] {
 export function trackAndStabilizeFrames(
   rawFrames: Array<{ index: number; time: number; contours: Contour[] }>,
   settings: PipelineSettings,
+  sources?: { imageData: ImageData }[],
 ): VectorFrame[] {
   let nextTrackId = 1;
   const frames: VectorFrame[] = [];
@@ -110,7 +111,8 @@ export function trackAndStabilizeFrames(
   for (let fIdx = 0; fIdx < rawFrames.length; fIdx++) {
     const raw = rawFrames[fIdx];
     const prevFrame = fIdx > 0 ? frames[fIdx - 1] : null;
-    const isKeyframe = fIdx === 0 || (settings.keyframeInterval > 0 && fIdx % settings.keyframeInterval === 0);
+    const isKeyframe =
+      fIdx === 0 || (settings.keyframeInterval > 0 && fIdx % settings.keyframeInterval === 0);
 
     // Prepare contours (if morphLock is on, scale vertex count by perimeter so tiny details
     // like wheels/eyes aren't bloated and large silhouettes keep sharp detail!)
@@ -118,10 +120,7 @@ export function trackAndStabilizeFrames(
       let pts = c.points;
       if (settings.morphLock) {
         const perim = polygonPerimeter(pts);
-        const targetN = Math.max(
-          10,
-          Math.min(settings.morphVertices, Math.round(perim / 5)),
-        );
+        const targetN = Math.max(10, Math.min(settings.morphVertices, Math.round(perim / 5)));
         pts = resampleClosedPolygon(pts, targetN);
       }
       pts = canonicalizeStart(pts);
@@ -129,23 +128,40 @@ export function trackAndStabilizeFrames(
     });
 
     if (prevFrame) {
+      const flow =
+        sources && settings.engine !== 'triangles'
+          ? blockFlow(sources[fIdx - 1].imageData, sources[fIdx].imageData)
+          : null;
+      const buckets = new Map<number, number[]>();
+      prepared.forEach((c, i) => {
+        if (!buckets.has(c.colorIndex)) buckets.set(c.colorIndex, []);
+        buckets.get(c.colorIndex)!.push(i);
+      });
       // Greedy minimum-cost bipartite matching between prevFrame.contours and prepared
       const candidates: Array<{ pi: number; ci: number; cost: number }> = [];
       for (let pi = 0; pi < prevFrame.contours.length; pi++) {
         const pc = prevFrame.contours[pi];
-        for (let ci = 0; ci < prepared.length; ci++) {
+        const { x: dx, y: dy } = flow?.(pc.centroid) ?? { x: 0, y: 0 };
+        const b = pc.bbox;
+        const predicted = { minX: b.minX + dx, maxX: b.maxX + dx, minY: b.minY + dy, maxY: b.maxY + dy };
+        const radius = Math.max(6, Math.sqrt(Math.abs(pc.area)) * 1.6, diag * 0.025);
+        for (const ci of buckets.get(pc.colorIndex) ?? []) {
           const cc = prepared[ci];
           if (pc.colorIndex !== cc.colorIndex || pc.isHole !== cc.isHole) continue;
 
-          const distNorm = Math.hypot(pc.centroid.x - cc.centroid.x, pc.centroid.y - cc.centroid.y) / diag;
+          const distance = Math.hypot(pc.centroid.x + dx - cc.centroid.x, pc.centroid.y + dy - cc.centroid.y);
+          if (distance > radius) continue;
+          const distNorm = distance / diag;
           if (distNorm > 0.35) continue;
 
-          const areaRatio = Math.abs(pc.area) > 1 && Math.abs(cc.area) > 1
-            ? Math.max(Math.abs(pc.area), Math.abs(cc.area)) / Math.min(Math.abs(pc.area), Math.abs(cc.area))
-            : 10;
+          const areaRatio =
+            Math.abs(pc.area) > 1 && Math.abs(cc.area) > 1
+              ? Math.max(Math.abs(pc.area), Math.abs(cc.area)) /
+                Math.min(Math.abs(pc.area), Math.abs(cc.area))
+              : 10;
           if (areaRatio > 4.5) continue;
 
-          const iou = bboxIoU(pc.bbox, cc.bbox);
+          const iou = bboxIoU(predicted, cc.bbox);
           const cost = distNorm * 2.0 + (1 - iou) * 1.2 + Math.log(areaRatio) * 0.4;
           candidates.push({ pi, ci, cost });
         }
@@ -168,6 +184,23 @@ export function trackAndStabilizeFrames(
         let pts = cc.points;
         if (settings.morphLock && pts.length !== pc.points.length) {
           pts = resampleClosedPolygon(pts, pc.points.length);
+        }
+        // Preserve every corner when the previous track needs a few more
+        // vertices. Only insert exact integer midpoints on straight edges.
+        if (!settings.morphLock && pts.length < pc.points.length && pc.points.length <= pts.length * 1.2) {
+          const expanded: Point[] = [];
+          let remaining = pc.points.length - pts.length;
+          pts.forEach((p, i) => {
+            expanded.push(p);
+            const q = pts[(i + 1) % pts.length];
+            const x = (p.x + q.x) / 2,
+              y = (p.y + q.y) / 2;
+            if (remaining && Number.isInteger(x) && Number.isInteger(y)) {
+              expanded.push({ x, y });
+              remaining--;
+            }
+          });
+          if (!remaining) pts = expanded;
         }
         // Ensure identical winding direction
         if (Math.sign(signedPolygonArea(pts)) !== Math.sign(pc.area)) {
@@ -315,6 +348,7 @@ export function evaluateMovieAtFrame(
 }
 
 function morphPoints(a: Point[], b: Point[], t: number): Point[] {
+  if (t === 0) return a;
   if (a.length === b.length) {
     const out: Point[] = new Array(a.length);
     const inv = 1 - t;
@@ -326,10 +360,14 @@ function morphPoints(a: Point[], b: Point[], t: number): Point[] {
     }
     return out;
   }
-  const n = Math.max(a.length, b.length);
-  const ra = a.length === n ? a : resampleClosedPolygon(a, n);
-  const rb = b.length === n ? b : alignPolygonRotation(ra, resampleClosedPolygon(b, n));
-  return morphPoints(ra, rb, t);
+  let pair = aligned.get(a);
+  if (!pair || pair.target !== b) {
+    const n = Math.max(a.length, b.length);
+    const from = resampleClosedPolygon(a, n);
+    pair = { target: b, from, to: alignPolygonRotation(from, resampleClosedPolygon(b, n)) };
+    aligned.set(a, pair);
+  }
+  return morphPoints(pair.from, pair.to, t);
 }
 
 function scaleAroundCentroid(pts: Point[], c: Point, scale: number): Point[] {
@@ -365,4 +403,47 @@ function bboxIoU(
   const areaA = Math.max(1, (a.maxX - a.minX) * (a.maxY - a.minY));
   const areaB = Math.max(1, (b.maxX - b.minX) * (b.maxY - b.minY));
   return inter / (areaA + areaB - inter);
+}
+
+const aligned = new WeakMap<Point[], { target: Point[]; from: Point[]; to: Point[] }>();
+
+// Sparse forward flow, cached per occupied block. A coarse-to-fine patch
+// search predicts where to look for a matching contour in the next frame.
+export function blockFlow(a: ImageData, b: ImageData) {
+  const cache = new Map<number, Point>();
+  const { width: w, height: h } = a;
+  return (p: Point) => {
+    const x = Math.floor(p.x / 8) * 8 + 4,
+      y = Math.floor(p.y / 8) * 8 + 4,
+      key = y * (w + 8) + x;
+    const hit = cache.get(key);
+    if (hit) return hit;
+    let best = Infinity,
+      result = { x: 0, y: 0 };
+    for (const step of [4, 2, 1]) {
+      const origin = result,
+        r = step === 4 ? 12 : step;
+      for (let dy = origin.y - r; dy <= origin.y + r; dy += step)
+        for (let dx = origin.x - r; dx <= origin.x + r; dx += step) {
+          let loss = Math.abs(dx) + Math.abs(dy);
+          for (let j = y - 6; j <= y + 6; j += 3)
+            for (let i = x - 6; i <= x + 6; i += 3) {
+              if (i < 0 || j < 0 || i >= w || j >= h) continue;
+              if (i + dx < 0 || j + dy < 0 || i + dx >= w || j + dy >= h) {
+                loss += 255;
+                continue;
+              }
+              const k = 4 * (j * w + i),
+                l = k + 4 * (dy * w + dx);
+              for (let c = 0; c < 3; c++) loss += Math.abs(a.data[k + c] - b.data[l + c]);
+            }
+          if (loss < best) {
+            best = loss;
+            result = { x: dx, y: dy };
+          }
+        }
+    }
+    cache.set(key, result);
+    return result;
+  };
 }

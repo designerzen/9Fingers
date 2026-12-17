@@ -51,9 +51,14 @@ const fc=uv(),frames=[];let prev=new Map();
 for(let fi=0;fi<fc;fi++){
   u8();const cc=uv(),cs=[],curr=new Map();
   for(let ci=0;ci<cc;ci++){
-    const m=u8(),col=m&15,dt=(m&32)!==0,tid=uv();let pts;
+    const m=u8(),col=(m&15)|((m>>2)&48),dt=(m&32)!==0,tid=uv();let pts;
     if(dt){const pp=prev.get(tid);pts=pp.map(q=>[q[0]+sv(),q[1]+sv()]);}
-    else{const n=uv();pts=new Array(n);if(n>0){let x=uv(),y=uv();pts[0]=[x,y];for(let i=1;i<n;i++){x+=sv();y+=sv();pts[i]=[x,y];}}}
+    else{const n=uv();pts=new Array(n);
+      if(n===0&&bytes[3]===50){
+        const ref=prev.get(tid),count=uv();pts=count?[]:ref;
+        for(let i=0;i<count;i++){const q=ref[Math.floor(i*ref.length/count)];pts.push([q[0]+sv(),q[1]+sv()]);}
+      }
+      if(n>0){let x=uv(),y=uv();pts[0]=[x,y];for(let i=1;i<n;i++){x+=sv();y+=sv();pts[i]=[x,y];}}}
     cs.push({tid,col,pts});curr.set(tid,pts);
   }
   prev=curr;frames.push(cs);
@@ -70,13 +75,17 @@ const toD=(pts)=>{
   return d+"Z";
 };
 const NS="http://www.w3.org/2000/svg";
-const bandEls=[];
+const bandEls=[],fades=[];
 for(let c=1;c<pal.length;c++){
   const el=document.createElementNS(NS,"path");
   el.setAttribute("fill",pal[c]);el.setAttribute("fill-rule","evenodd");
   if(pal.length>2){el.setAttribute("stroke",pal[c]);el.setAttribute("stroke-width","0.7");el.setAttribute("stroke-linejoin","round");}
   root.appendChild(el);bandEls[c]=el;
+  fades[c]=[0,1].map(()=>{const path=document.createElementNS(NS,"path");
+    path.setAttribute("fill",pal[c]);path.setAttribute("fill-rule","evenodd");root.appendChild(path);return path;});
 }
+const sample=${resampleClosedPolygon.toString()},align=${alignPolygonRotation.toString()};
+const points=pts=>pts.map(([x,y])=>({x,y}));
 let t0=performance.now();
 const tick=(now)=>{
   const ff=((now-t0)/1000)*fps;
@@ -85,16 +94,35 @@ const tick=(now)=>{
   const f0=frames[idx0],f1=frames[idx1],m1=new Map();
   for(const c of f1)m1.set(c.tid,c);
   const byBand=Array.from({length:pal.length},()=>"");
+  const fading=byBand.map(()=>["",""]);
+  function fade(c,side,scale){
+    const n=c.pts.length;
+    let x=0,y=0;for(const p of c.pts){x+=p[0]/n;y+=p[1]/n;}
+    fading[c.col][side]+=toD(c.pts.map(([u,v])=>[x+(u-x)*scale,y+(v-y)*scale]));
+  }
   for(const c0 of f0){
     const c1=m1.get(c0.tid);
-    if(c1&&c1.pts.length===c0.pts.length&&t>0){
-      const mp=c0.pts.map((a,i)=>[a[0]*inv+c1.pts[i][0]*t,a[1]*inv+c1.pts[i][1]*t]);
+    if(c1)m1.delete(c0.tid);
+    if(!c1&&t>0.01){if(t<0.98)fade(c0,0,1-t*0.35);continue;}
+    if(c1&&t>0){
+      if(!c0.pair){
+        const n=Math.max(c0.pts.length,c1.pts.length);
+        const a=points(c0.pts),b=points(c1.pts);
+        if(a.length===b.length)c0.pair=[a,b];
+        else{const from=sample(a,n);c0.pair=[from,align(from,sample(b,n))];}
+      }
+      const [from,to]=c0.pair;
+      const mp=from.map((a,i)=>[a.x*inv+to[i].x*t,a.y*inv+to[i].y*t]);
       byBand[c0.col]+=toD(mp);
     }else{
       byBand[c0.col]+=toD(c0.pts);
     }
   }
-  for(let c=1;c<pal.length;c++)if(bandEls[c])bandEls[c].setAttribute("d",byBand[c]);
+  if(t>0.02)for(const c of m1.values())fade(c,1,0.65+t*0.35);
+  for(let c=1;c<pal.length;c++){
+    bandEls[c].setAttribute("d",byBand[c]);
+    fades[c].forEach((path,i)=>{path.setAttribute("d",fading[c][i]);path.setAttribute("opacity",i?t:inv);});
+  }
   if(fc>1)requestAnimationFrame(tick);
 };
 requestAnimationFrame(tick);

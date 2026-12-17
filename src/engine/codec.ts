@@ -2,7 +2,7 @@ import type { CompressionStats, Contour, Point, VectorFrame, VectorMovie } from 
 import { buildContour } from './vectorizer';
 
 const MAGIC_RAW = [0x39, 0x46, 0x56, 0x31]; // "9FV1"
-const MAGIC_GZ = [0x39, 0x46, 0x47, 0x5a];  // "9FGZ"
+const MAGIC_GZ = [0x39, 0x46, 0x47, 0x5a]; // "9FGZ"
 
 class ByteWriter {
   private buf: Uint8Array;
@@ -89,9 +89,7 @@ class ByteReader {
 
 function hexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
-  const full = clean.length === 3
-    ? clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2]
-    : clean;
+  const full = clean.length === 3 ? clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2] : clean;
   const num = parseInt(full, 16) || 0;
   return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
 }
@@ -106,14 +104,18 @@ function rgbToHex(r: number, g: number, b: number): string {
  */
 export function encode9FRaw(movie: VectorMovie): Uint8Array {
   const w = new ByteWriter();
-  for (const m of MAGIC_RAW) w.u8(m);
+  // V2 adds six-bit colours and a zero-length escape for reference tracks.
+  const v2 = movie.version >= 2 || movie.palette.length > 16;
+  for (const m of MAGIC_RAW.slice(0, 3)) w.u8(m);
+  w.u8(v2 ? 0x32 : 0x31);
 
   w.u16(movie.width);
   w.u16(movie.height);
   w.u16(Math.round(movie.fps * 100));
   w.u8(movie.quantScale || 1);
 
-  const pal = movie.palette.slice(0, 16);
+  if (movie.palette.length > 64) throw new Error('Maximum palette size is 64');
+  const pal = movie.palette;
   w.u8(pal.length);
   for (const hex of pal) {
     const [r, g, b] = hexToRgb(hex);
@@ -135,18 +137,42 @@ export function encode9FRaw(movie: VectorMovie): Uint8Array {
     const currTrackMap = new Map<number, Point[]>();
 
     for (const c of frame.contours) {
+      if (v2 && !c.points.length) throw Error('Empty contour cannot be encoded');
       const prevPts = !isKey ? prevTrackMap.get(c.trackId) : undefined;
-      const canTemporalDelta = Boolean(prevPts && prevPts.length === c.points.length);
+      const sameCount = prevPts && prevPts.length === c.points.length;
+      const unchanged =
+        v2 && sameCount && c.points.every((p, i) => p.x === prevPts[i].x && p.y === prevPts[i].y);
+      const resize =
+        v2 &&
+        prevPts?.length &&
+        !sameCount &&
+        c.points.length >= 3 &&
+        Math.abs(prevPts.length - c.points.length) <= prevPts.length * 0.25 &&
+        c.points.every((p, i) => {
+          const q = prevPts[Math.floor((i * prevPts.length) / c.points.length)];
+          return Math.abs(q.x - p.x) < 32 && Math.abs(q.y - p.y) < 32;
+        });
+      const canTemporalDelta = sameCount && !unchanged;
 
       const meta =
         (c.colorIndex & 0x0f) |
+        ((c.colorIndex & 48) << 2) |
         (c.isHole ? 0x10 : 0) |
         (canTemporalDelta ? 0x20 : 0);
       w.u8(meta);
       w.uvarint(c.trackId);
 
       const pts = c.points;
-      if (canTemporalDelta && prevPts) {
+      if (prevPts && (unchanged || resize)) {
+        w.uvarint(0);
+        w.uvarint(unchanged ? 0 : pts.length);
+        if (!unchanged)
+          for (let i = 0; i < pts.length; i++) {
+            const q = prevPts[Math.floor((i * prevPts.length) / pts.length)];
+            w.svarint(Math.round(pts[i].x) - Math.round(q.x));
+            w.svarint(Math.round(pts[i].y) - Math.round(q.y));
+          }
+      } else if (canTemporalDelta && prevPts) {
         for (let i = 0; i < pts.length; i++) {
           w.svarint(Math.round(pts[i].x) - Math.round(prevPts[i].x));
           w.svarint(Math.round(pts[i].y) - Math.round(prevPts[i].y));
@@ -187,17 +213,19 @@ export function decode9FRaw(bytes: Uint8Array): VectorMovie {
     bytes[0] !== MAGIC_RAW[0] ||
     bytes[1] !== MAGIC_RAW[1] ||
     bytes[2] !== MAGIC_RAW[2] ||
-    bytes[3] !== MAGIC_RAW[3]
+    (bytes[3] !== MAGIC_RAW[3] && bytes[3] !== 0x32)
   ) {
-    throw new Error('Invalid .9f file: missing 9FV1 header');
+    throw new Error('Invalid .9f file: missing 9FV1 or 9FV2 header');
   }
 
+  const version = bytes[3] === 0x32 ? 2 : 1;
   const r = new ByteReader(bytes.subarray(4));
   const width = r.u16();
   const height = r.u16();
   const fps = r.u16() / 100;
   const quantScale = r.u8() || 1;
   const palLen = r.u8();
+  if (!palLen || palLen > 64) throw Error('Invalid palette length');
 
   const palette: string[] = [];
   for (let i = 0; i < palLen; i++) {
@@ -217,7 +245,7 @@ export function decode9FRaw(bytes: Uint8Array): VectorMovie {
 
     for (let ci = 0; ci < contourCount; ci++) {
       const meta = r.u8();
-      const colorIndex = meta & 0x0f;
+      const colorIndex = (meta & 0x0f) | ((meta >> 2) & 48);
       const isHole = (meta & 0x10) !== 0;
       const isTemporalDelta = (meta & 0x20) !== 0;
       const trackId = r.uvarint();
@@ -234,7 +262,18 @@ export function decode9FRaw(bytes: Uint8Array): VectorMovie {
         }
       } else {
         const n = r.uvarint();
-        pts = new Array(n);
+        if (version === 2 && n === 0) {
+          const ref = prevTrackMap.get(trackId);
+          if (!ref?.length || isKeyframe) throw Error('Missing reference geometry');
+          const count = r.uvarint();
+          pts = count ? [] : ref.map((p) => ({ ...p }));
+          for (let i = 0; i < count; i++) {
+            const q = ref[Math.floor((i * ref.length) / count)];
+            pts.push({ x: q.x + r.svarint(), y: q.y + r.svarint() });
+          }
+        } else {
+          pts = new Array(n);
+        }
         if (n > 0) {
           let x = r.uvarint();
           let y = r.uvarint();
@@ -264,7 +303,7 @@ export function decode9FRaw(bytes: Uint8Array): VectorMovie {
   }
 
   return {
-    version: 1,
+    version,
     width,
     height,
     fps,

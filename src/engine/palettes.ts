@@ -59,7 +59,7 @@ export function getPalettePreset(id: string): PalettePreset {
 
 /**
  * Samples `count` evenly spaced colors along a preset's gradient ramp so stylized
- * palettes work smoothly with ANY number of K-Means color bands (2..12).
+ * palettes work smoothly with ANY number of K-Means color bands (2..64).
  */
 export function expandPaletteColors(ramp: string[], count: number): string[] {
   if (count <= 0) return [];
@@ -71,7 +71,14 @@ export function expandPaletteColors(ramp: string[], count: number): string[] {
     return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   };
   const toHex = (r: number, g: number, b: number) =>
-    '#' + [r, g, b].map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0')).join('');
+    '#' +
+    [r, g, b]
+      .map((v) =>
+        Math.max(0, Math.min(255, Math.round(v)))
+          .toString(16)
+          .padStart(2, '0'),
+      )
+      .join('');
 
   const parsed = ramp.map(parse);
   const out: string[] = [];
@@ -98,10 +105,50 @@ export interface StudioPreset {
   patch: Partial<PipelineSettings>;
 }
 
+function style(
+  name: string,
+  tagline: string,
+  maxDimension: number,
+  fps: number,
+  bands: number,
+  refinement: number,
+  engine: PipelineSettings['engine'] = 'trace',
+): StudioPreset {
+  return {
+    id: name.toLowerCase(),
+    name,
+    tagline,
+    patch: {
+      ...(name === 'Ultra' ? { duration: 1 } : {}),
+      engine,
+      maxDimension,
+      fps,
+      bands,
+      refinement,
+      segmentation: engine === 'layered' ? 'ai-webgpu' : 'color-cel',
+      paletteId: 'source-auto',
+      preBlur: 2,
+      minArea: 14,
+      simplifyEpsilon: 1.2,
+      smoothPasses: engine === 'illustration' ? 1 : 0,
+      temporalSmooth: 0.2,
+      morphLock: false,
+      threshold: -1,
+      invert: false,
+    },
+  };
+}
+
 export const STUDIO_PRESETS: StudioPreset[] = [
+  style('Faithful', '16 colours · preserve fine edges', 640, 20, 16, 2),
+  style('Ultra', '32 colours · 1 second or still', 1280, 30, 32, 3),
+  style('Floppy', '4 colours · 8 fps · 880 KiB target', 256, 8, 4, 0),
+  style('Primitive', 'Adaptive triangles · WebGPU or CPU', 320, 12, 16, 2, 'triangles'),
+  style('Layered', 'AI subject · simplified scenery', 420, 12, 16, 1, 'layered'),
+  style('Illustration', 'Rounded contours · smooth curves', 512, 15, 16, 1, 'illustration'),
   {
     id: 'another-world-color',
-    name: 'Graphic Color Rotoscope',
+    name: 'Classic',
     tagline: 'True video colors · flat bilateral polygons (best for any real footage)',
     patch: {
       segmentation: 'color-cel',
@@ -179,6 +226,9 @@ export const STUDIO_PRESETS: StudioPreset[] = [
 ];
 
 export const DEFAULT_SETTINGS: PipelineSettings = {
+  engine: 'trace',
+  refinement: 1,
+  targetKB: 0,
   fps: 12,
   maxDimension: 320,
   width: 320,
@@ -189,7 +239,7 @@ export const DEFAULT_SETTINGS: PipelineSettings = {
   aiModel: 'briaai/RMBG-1.4',
   threshold: -1,
   invert: false,
-  bands: 8,
+  bands: 12,
   temporalSmooth: 0.25,
   preBlur: 2,
   simplifyEpsilon: 1.0,

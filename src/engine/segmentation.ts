@@ -16,6 +16,7 @@ export interface SegmentedFrame {
   maxBand: number;
   /** True for cumulative luminance bands (labels >= b); false for disjoint color regions (labels === b). */
   stackedBands: boolean;
+  ancestors?: Uint8Array[];
 }
 
 export interface SegmentationResult {
@@ -114,11 +115,12 @@ export async function segmentFrames(
   // MODE 1: True-Color Bilateral + Global K-Means++ Flat Polygon Rotoscope
   // -------------------------------------------------------------------------
   if (settings.segmentation === 'color-cel') {
-    const K = Math.max(2, Math.min(12, settings.bands));
+    const K = Math.max(2, Math.min(64, settings.bands));
     const filteredRgbFrames: Uint8Array[] = [];
     let prevRgb: Float32Array | null = null;
 
     for (let i = 0; i < frames.length; i++) {
+      if (typeof window!=='undefined' && i%4===0) await new Promise(resolve=>setTimeout(resolve,0));
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const rawRgb = extractRgb(frames[i].imageData.data, pixelCount);
       const bilateral = settings.preBlur > 0
@@ -141,6 +143,7 @@ export async function segmentFrames(
     const rawAssignments: Uint8Array[] = [];
 
     for (let i = 0; i < filteredRgbFrames.length; i++) {
+      if (typeof window!=='undefined' && i%4===0) await new Promise(resolve=>setTimeout(resolve,0));
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const rgb = filteredRgbFrames[i];
       const assign = new Uint8Array(pixelCount);
@@ -199,6 +202,21 @@ export async function segmentFrames(
       );
     }
 
+    // Paint a similar colour beneath each region. Simplifying a small island
+    // then reveals its closest earlier colour instead of the global background.
+    const ancestors=Array.from({length:K},()=>new Uint8Array(K));
+    for(let i=1;i<K;i++) {
+      const o=3*order[i];
+      let best=Infinity,parent=0;
+      for(let j=0;j<i;j++) {
+        const p=3*order[j];
+        const d=perceptualDistSq(centroids[o],centroids[o+1],centroids[o+2],
+          centroids[p],centroids[p+1],centroids[p+2]);
+        if(d<best){best=d;parent=j;}
+      }
+      ancestors[i].set(ancestors[parent]);
+      ancestors[i][i]=1;
+    }
     const segFrames: SegmentedFrame[] = rawAssignments.map((assign, i) => {
       const remapped = new Uint8Array(pixelCount);
       const alphaMask = new Uint8Array(pixelCount);
@@ -214,6 +232,7 @@ export async function segmentFrames(
         width,
         height,
         labels: cleaned,
+        ancestors,
         alphaMask,
         maxBand: K - 1,
         stackedBands: false,
@@ -233,12 +252,14 @@ export async function segmentFrames(
     const RawImageClass = mod.RawImage as unknown as RawImageCtor;
 
     const cutoff = settings.threshold >= 0 ? settings.threshold : 128;
-    const fgBands = Math.max(1, Math.min(8, settings.bands));
+    const layered = settings.engine === 'layered';
+    const fgBands = layered ? 10 : Math.max(1, Math.min(63, settings.bands));
     const masks: Uint8Array[] = [];
     const fgRgbs: Uint8Array[] = [];
     let prevMask: Float32Array | null = null;
 
     for (let i = 0; i < frames.length; i++) {
+      if (typeof window!=='undefined' && i%4===0) await new Promise(resolve=>setTimeout(resolve,0));
       if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
       const rgba = frames[i].imageData.data;
       const rawImg = new RawImageClass(rgba, width, height, 4);
@@ -334,6 +355,20 @@ export async function segmentFrames(
         stackedBands: false,
       };
     });
+    if (layered) {
+      const background = masks.map(mask => mask.map(v => 255-v));
+      const bg = fitGlobalKMeansPalette(fgRgbs, 6, background);
+      const colors = Array.from({length:6}, (_,k)=>rgbToHex(bg[3*k],bg[3*k+1],bg[3*k+2]));
+      for (const [i,seg] of segFrames.entries()) {
+        const rgb = fgRgbs[i];
+        for (let p=0;p<pixelCount;p++) {
+          seg.labels[p] = seg.labels[p] ? seg.labels[p]+5 :
+            nearestCentroid(rgb[p*3],rgb[p*3+1],rgb[p*3+2],bg);
+        }
+        seg.maxBand=15;
+      }
+      return { frames:segFrames, sourcePalette:[...colors,...sourcePalette.slice(1)] };
+    }
 
     return { frames: segFrames, sourcePalette };
   }
@@ -407,7 +442,8 @@ export async function segmentFrames(
       const cutoff = settings.threshold >= 0 ? settings.threshold : otsuThreshold(u8Smooth);
       for (let p = 0; p < pixelCount; p++) {
         const v = u8Smooth[p];
-        const isFg = settings.invert ? v < cutoff : v >= cutoff;
+        const bright = settings.threshold < 0 ? v > cutoff : v >= cutoff;
+        const isFg = settings.invert ? !bright : bright;
         labels[p] = isFg ? 1 : 0;
         alphaMask[p] = isFg ? 255 : 0;
       }
@@ -661,7 +697,7 @@ export function fitGlobalKMeansPalette(
   K: number,
   optionalMasks?: Uint8Array[],
 ): Float32Array {
-  const maxSamples = 4500;
+  const maxSamples = Math.max(6000, 500*K);
   const totalPixels = rgbFrames.reduce((sum, f) => sum + f.length / 3, 0);
   const stride = Math.max(1, Math.floor(totalPixels / maxSamples));
 
@@ -670,7 +706,7 @@ export function fitGlobalKMeansPalette(
     const rgb = rgbFrames[fi];
     const mask = optionalMasks?.[fi];
     const pixCount = rgb.length / 3;
-    for (let p = fi % stride; p < pixCount; p += stride) {
+    for (let p = (fi*7919) % stride; p < pixCount; p += stride) {
       if (mask && mask[p] === 0) continue;
       const o = p * 3;
       samples.push(rgb[o], rgb[o + 1], rgb[o + 2]);
@@ -774,7 +810,7 @@ function extractAlphaFromAiOutput(output: unknown, targetW: number, targetH: num
   };
 
   if (!img?.data || !img.width || !img.height) {
-    return new Uint8Array(targetW * targetH);
+    throw Error('The AI model returned no usable mask. Try another model or the Faithful preset.');
   }
 
   const srcW = img.width;
@@ -945,7 +981,7 @@ function estimateBorderBackground(img: ImageData): [number, number, number] {
  */
 function despeckleLabels(labels: Uint8Array, w: number, h: number): Uint8Array {
   const out = new Uint8Array(labels);
-  const counts = new Uint8Array(16);
+  const counts = new Uint8Array(64);
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       counts.fill(0);
@@ -955,7 +991,7 @@ function despeckleLabels(labels: Uint8Array, w: number, h: number): Uint8Array {
       for (let dy = -1; dy <= 1; dy++) {
         const row = (y + dy) * w;
         for (let dx = -1; dx <= 1; dx++) {
-          const l = labels[row + x + dx] & 15;
+          const l = labels[row + x + dx];
           const c = ++counts[l];
           if (c > bestCount) {
             bestCount = c;
@@ -964,7 +1000,7 @@ function despeckleLabels(labels: Uint8Array, w: number, h: number): Uint8Array {
         }
       }
       // Only eliminate isolated 1-2px specks (center + at most 1 neighbor = count <= 2)
-      if (counts[center & 15] <= 2) {
+      if (counts[center] <= 2) {
         out[y * w + x] = bestLabel;
       }
     }

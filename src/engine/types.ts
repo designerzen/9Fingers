@@ -67,6 +67,9 @@ export interface PalettePreset {
 }
 
 export interface PipelineSettings {
+  refinement?: number;
+  targetKB?: number;
+  engine?: 'trace' | 'triangles' | 'layered' | 'illustration';
   fps: number;
   /** Long-side target resolution in pixels; short side auto-matches source aspect ratio (zero black bars!). */
   maxDimension: number;
@@ -82,7 +85,7 @@ export interface PipelineSettings {
   threshold: number;
   /** Invert foreground/background. */
   invert: boolean;
-  /** Number of color regions / tone bands (1..12). */
+  /** Number of color regions / tone bands (1..64). */
   bands: number;
   /** Motion-aware temporal smoothing strength (0..0.85). */
   temporalSmooth: number;

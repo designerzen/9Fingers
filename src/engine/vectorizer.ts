@@ -10,22 +10,28 @@ type EdgeId = 0 | 1 | 2 | 3;
  * Outer contours wind with positive shoelace area; interior holes wind with negative area.
  */
 const MS_TABLE: ReadonlyArray<ReadonlyArray<readonly [EdgeId, EdgeId]>> = [
-  [],                 // 0: 0000
-  [[3, 2]],           // 1: BL -> W->S
-  [[2, 1]],           // 2: BR -> S->E
-  [[3, 1]],           // 3: BL+BR -> W->E
-  [[1, 0]],           // 4: TR -> E->N
-  [[3, 2], [1, 0]],   // 5: TR+BL saddle
-  [[2, 0]],           // 6: TR+BR -> S->N
-  [[3, 0]],           // 7: ~TL -> W->N
-  [[0, 3]],           // 8: TL -> N->W
-  [[0, 2]],           // 9: TL+BL -> N->S
-  [[0, 3], [2, 1]],   // 10: TL+BR saddle
-  [[0, 1]],           // 11: ~TR -> N->E
-  [[1, 3]],           // 12: TL+TR -> E->W
-  [[1, 2]],           // 13: ~BR -> E->S
-  [[2, 3]],           // 14: ~BL -> S->W
-  [],                 // 15: 1111
+  [], // 0: 0000
+  [[3, 2]], // 1: BL -> W->S
+  [[2, 1]], // 2: BR -> S->E
+  [[3, 1]], // 3: BL+BR -> W->E
+  [[1, 0]], // 4: TR -> E->N
+  [
+    [3, 2],
+    [1, 0],
+  ], // 5: TR+BL saddle
+  [[2, 0]], // 6: TR+BR -> S->N
+  [[3, 0]], // 7: ~TL -> W->N
+  [[0, 3]], // 8: TL -> N->W
+  [[0, 2]], // 9: TL+BL -> N->S
+  [
+    [0, 3],
+    [2, 1],
+  ], // 10: TL+BR saddle
+  [[0, 1]], // 11: ~TR -> N->E
+  [[1, 3]], // 12: TL+TR -> E->W
+  [[1, 2]], // 13: ~BR -> E->S
+  [[2, 3]], // 14: ~BL -> S->W
+  [], // 15: 1111
 ];
 
 /**
@@ -35,34 +41,42 @@ const MS_TABLE: ReadonlyArray<ReadonlyArray<readonly [EdgeId, EdgeId]>> = [
 export function vectorizeSegmentedFrame(
   seg: SegmentedFrame,
   settings: PipelineSettings,
+  loopCache = new Map<number, Point[][]>(),
 ): Contour[] {
   const { width, height, labels, maxBand, stackedBands } = seg;
   const contours: Contour[] = [];
 
   for (let band = 1; band <= maxBand; band++) {
-    const mask = new Uint8Array(width * height);
-    let fgCount = 0;
-    for (let i = 0; i < labels.length; i++) {
-      const active = stackedBands ? labels[i] >= band : labels[i] === band;
-      if (active) {
-        mask[i] = 1;
-        fgCount++;
+    const backdrop = settings.engine === 'layered' && band < 6;
+    const minArea = settings.minArea * (backdrop ? 4 : 1);
+    let rawLoops = loopCache.get(band);
+    if (!rawLoops) {
+      const include = new Uint8Array(maxBand + 1);
+      for (let k = 1; k <= maxBand; k++)
+        include[k] = seg.ancestors?.[k][band] ?? Number(stackedBands ? k >= band : k === band);
+      const mask = new Uint8Array(width * height);
+      let fgCount = 0;
+      for (let i = 0; i < labels.length; i++) {
+        const active = include[labels[i]];
+        if (active) {
+          mask[i] = 1;
+          fgCount++;
+        }
       }
+      rawLoops = fgCount ? extractMarchingSquaresLoops(mask, width, height) : [];
+      loopCache.set(band, rawLoops);
     }
-    if (fgCount < settings.minArea) continue;
-
-    const rawLoops = extractMarchingSquaresLoops(mask, width, height);
 
     for (const loop of rawLoops) {
       const rawArea = signedPolygonArea(loop);
       const absArea = Math.abs(rawArea);
-      if (absArea < settings.minArea) continue;
+      if (absArea < minArea) continue;
 
       let pts = removeCollinearPoints(loop);
       for (let s = 0; s < settings.smoothPasses; s++) {
         pts = chaikinClosed(pts);
       }
-      pts = simplifyClosedPolygon(pts, settings.simplifyEpsilon);
+      pts = simplifyClosedPolygon(pts, settings.simplifyEpsilon * (backdrop ? 2 : 1)).map((p) => ({ ...p }));
       if (pts.length < 3) continue;
 
       // Clamp back into [0..width] x [0..height]
@@ -72,7 +86,7 @@ export function vectorizeSegmentedFrame(
       }
 
       const area = signedPolygonArea(pts);
-      if (Math.abs(area) < settings.minArea * 0.5) continue;
+      if (Math.abs(area) < minArea * 0.5) continue;
 
       contours.push(buildContour(pts, band, area));
     }
@@ -94,10 +108,13 @@ export function extractMarchingSquaresLoops(mask: Uint8Array, w: number, h: numb
   const packEdge = (ix: number, iy: number, edge: EdgeId): number => {
     let hx = 2 * ix;
     let hy = 2 * iy;
-    if (edge === 0) hy -= 1;      // N
-    else if (edge === 1) hx += 1; // E
-    else if (edge === 2) hy += 1; // S
-    else hx -= 1;                 // W
+    if (edge === 0)
+      hy -= 1; // N
+    else if (edge === 1)
+      hx += 1; // E
+    else if (edge === 2)
+      hy += 1; // S
+    else hx -= 1; // W
     // Shift by +2 so coordinates are always >= 0
     return (hy + 2) * stride + (hx + 2);
   };
@@ -115,11 +132,7 @@ export function extractMarchingSquaresLoops(mask: Uint8Array, w: number, h: numb
 
   for (let iy = 0; iy <= h; iy++) {
     for (let ix = 0; ix <= w; ix++) {
-      const code =
-        (at(ix - 1, iy - 1) << 3) |
-        (at(ix, iy - 1) << 2) |
-        (at(ix, iy) << 1) |
-        at(ix - 1, iy);
+      const code = (at(ix - 1, iy - 1) << 3) | (at(ix, iy - 1) << 2) | (at(ix, iy) << 1) | at(ix - 1, iy);
       if (code === 0 || code === 15) continue;
       const segs = MS_TABLE[code];
       for (let s = 0; s < segs.length; s++) {
