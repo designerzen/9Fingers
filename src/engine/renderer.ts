@@ -83,6 +83,13 @@ export function renderVectorFrame(
       if (!opts.wireframe) {
         ctx.fillStyle = fillColor;
         ctx.fill('evenodd');
+        // Seal sub-pixel anti-aliasing seams between adjacent disjoint color regions!
+        if (maxColor > 1) {
+          ctx.strokeStyle = fillColor;
+          ctx.lineWidth = Math.max(0.65, 1.0 / Math.min(scaleX, scaleY));
+          ctx.lineJoin = 'round';
+          ctx.stroke();
+        }
       } else {
         ctx.strokeStyle = fillColor;
         ctx.lineWidth = Math.max(0.8, 1.2 / scaleX);
@@ -174,6 +181,11 @@ function drawBackdrop(
   clockSec: number,
 ) {
   const bg = palette[0] ?? '#120824';
+
+  if (mode === 'transparent-alpha') {
+    ctx.clearRect(0, 0, w, h);
+    return;
+  }
 
   if (mode === 'checker-transparent') {
     const cell = 16;

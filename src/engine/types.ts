@@ -3,7 +3,7 @@ export interface Point {
   y: number;
 }
 
-/** A closed polygon contour on a given color/tone band. */
+/** A closed polygon contour on a given color/tone layer. */
 export interface Contour {
   /** Persistent ID linking matched shapes across frames for morphing & delta compression. */
   trackId: number;
@@ -42,29 +42,37 @@ export interface VectorMovie {
 }
 
 export type SegmentationMode =
-  | 'ai-webgpu'       // @huggingface/transformers WebGPU subject matting (RMBG-1.4 / MODNet)
-  | 'luma-silhouette' // Fast classic 9 Fingers high-contrast threshold
-  | 'cel-bands'       // Multi-tone posterized cel layers (State of the Art / Another World)
-  | 'diff-key';       // Background difference key against frame 0 or border color
+  | 'color-cel'       // True-color RGB bilateral + K-Means++ flat polygon rotoscope (Another World)
+  | 'ai-webgpu'       // @huggingface/transformers WebGPU subject cutout (9 Fingers isolated subject)
+  | 'luma-silhouette' // Classic high-contrast 9 Fingers monochrome silhouette
+  | 'cel-bands'       // Multi-tone luminance posterized cel layers
+  | 'diff-key';       // Background difference key against frame 0 / border color
 
 export type BackdropMode =
   | 'solid'
   | 'spaceballs-bars'
   | 'amiga-copper'
-  | 'checker-transparent';
+  | 'checker-transparent'
+  | 'transparent-alpha';
 
 export interface PalettePreset {
   id: string;
   name: string;
   description: string;
-  /** Index 0 is background, 1..N are foreground bands (dark -> bright or silhouette -> highlights). */
+  /** Index 0 is background, 1..N are foreground colors (strictly dark -> bright for stylized palettes). */
   colors: string[];
   backdrop: BackdropMode;
+  /** When true, palette colors are learned directly from the source video via K-Means++. */
+  useSourceColors?: boolean;
 }
 
 export interface PipelineSettings {
   fps: number;
+  /** Long-side target resolution in pixels; short side auto-matches source aspect ratio (zero black bars!). */
+  maxDimension: number;
+  /** Computed working width (matches source aspect ratio). */
   width: number;
+  /** Computed working height (matches source aspect ratio). */
   height: number;
   startTime: number;
   duration: number;
@@ -74,25 +82,25 @@ export interface PipelineSettings {
   threshold: number;
   /** Invert foreground/background. */
   invert: boolean;
-  /** Number of foreground tone bands in cel-bands mode (1..5). */
+  /** Number of color regions / tone bands (1..12). */
   bands: number;
-  /** Temporal mask smoothing strength (0..0.85). */
+  /** Motion-aware temporal smoothing strength (0..0.85). */
   temporalSmooth: number;
-  /** Edge-preserving pre-blur radius (0..3). */
+  /** Edge-preserving bilateral pre-filter strength (0..3). */
   preBlur: number;
-  /** Polygon simplification epsilon in working pixels (0.5..8). */
+  /** Polygon simplification epsilon in working pixels (0.4..6). */
   simplifyEpsilon: number;
   /** Chaikin corner-smoothing passes (0..2). */
   smoothPasses: number;
   /** Minimum contour area in working pixels² to keep. */
   minArea: number;
-  /** Lock matched contours to fixed vertex counts for ultra-smooth morphing & P-frame deltas. */
+  /** Lock matched contours to fixed vertex counts for P-frame delta compression. */
   morphLock: boolean;
-  /** Target vertices per contour when morphLock is enabled (16..96). */
+  /** Max vertices per contour when morphLock is enabled (16..96). */
   morphVertices: number;
   /** Force an I-frame every N frames for seeking & error resilience. */
   keyframeInterval: number;
-  /** Palette preset ID. */
+  /** Palette preset ID ('source-auto' uses real video colors!). */
   paletteId: string;
 }
 

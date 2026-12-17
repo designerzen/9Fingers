@@ -15,7 +15,7 @@ function localInputPlugin(): Plugin {
         const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
         if (reqPath === '/list.json') {
           const files = fs.existsSync(inputDir)
-            ? fs.readdirSync(inputDir).filter((f) => /\.(mp4|webm|mov|png|jpe?g|webp)$/i.test(f))
+            ? fs.readdirSync(inputDir).filter((f) => /\.(mp4|webm|mov|mkv|ts|png|jpe?g|webp)$/i.test(f))
             : [];
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ files }));
@@ -33,6 +33,8 @@ function localInputPlugin(): Plugin {
           ext === '.mp4' ? 'video/mp4'
             : ext === '.webm' ? 'video/webm'
             : ext === '.mov' ? 'video/quicktime'
+            : ext === '.mkv' ? 'video/x-matroska'
+            : ext === '.ts' ? 'video/mp2t'
             : ext === '.png' ? 'image/png'
             : ext === '.webp' ? 'image/webp'
             : 'image/jpeg';

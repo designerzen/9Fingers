@@ -14,13 +14,20 @@ import {
   getPalettePreset,
 } from './engine/palettes';
 import {
+  computeWorkingDimensions,
   extractImageFrames,
   extractVideoFrames,
   generateSyntheticDancerFrames,
-  probeVideo,
+  openVideoSource,
+  probeImage,
+  type LoadedVideoHandle,
   type MediaSourceInfo,
 } from './engine/videoIngest';
-import { runVectorPipeline } from './engine/pipeline';
+import {
+  exportVideoWithMediabunny,
+  type VideoExportFormat,
+} from './engine/videoExport';
+import { resolveMoviePalette, runVectorPipeline } from './engine/pipeline';
 import { decode9F, computeCompressionStats } from './engine/codec';
 import {
   exportPureSmilSvg,
@@ -35,10 +42,11 @@ type ViewMode = 'vector' | 'split' | 'mask';
 interface AppState {
   settings: PipelineSettings;
   sourceInfo: MediaSourceInfo;
-  loadedVideo: HTMLVideoElement | null;
+  loadedVideo: LoadedVideoHandle | null;
   loadedImageUrl: string | null;
   extractedFrames: ExtractedFrame[];
   segmentedFrames: SegmentedFrame[];
+  sourcePalette: string[];
   movie: VectorMovie | null;
   stats: CompressionStats | null;
   compressedBinary: Uint8Array | null;
@@ -74,6 +82,7 @@ const state: AppState = {
   loadedImageUrl: null,
   extractedFrames: [],
   segmentedFrames: [],
+  sourcePalette: ['#10121a', '#f5efe6'],
   movie: null,
   stats: null,
   compressedBinary: null,
@@ -83,12 +92,12 @@ const state: AppState = {
   playbackRate: 1,
   viewMode: 'split',
   interpolate: true,
-  smoothCurves: true,
+  smoothCurves: false,
   wireframe: false,
   showVertices: false,
-  crtScanlines: true,
-  motionTrails: true,
-  backdrop: 'spaceballs-bars',
+  crtScanlines: false,
+  motionTrails: false,
+  backdrop: 'solid',
   localInputFiles: [],
   busy: false,
   abortController: null,
@@ -125,7 +134,7 @@ appRoot.innerHTML = `
   <header class="topbar">
     <div class="brand">
       <h1>9Fingers Studio</h1>
-      <span class="badge">2026 WebGPU + .9f Vector Codec</span>
+      <span class="badge">2026 WebGPU · Mediabunny · .9f Codec</span>
     </div>
     <div class="topbar-actions">
       <button id="btn-load-demo" class="accent" title="Generate the built-in Spaceballs-inspired dancing silhouette loop">▶ Load Demo Dancer</button>
@@ -140,11 +149,11 @@ appRoot.innerHTML = `
       <section class="card">
         <div class="card-title">
           <span>1. Source Media</span>
-          <span class="hint">MP4 / WebM / PNG / .9f</span>
+          <span class="hint">MP4 / MOV / WebM / MKV / PNG / .9f</span>
         </div>
         <div id="dropzone" class="dropzone">
-          <p>Drop a video, image, or <code>.9f</code> file here — or click to browse</p>
-          <input id="file-input" type="file" accept="video/*,image/*,.9f" hidden />
+          <p>Drop a video (MP4/MOV/WebM/MKV via Mediabunny), image, or <code>.9f</code> here</p>
+          <input id="file-input" type="file" accept="video/*,image/*,.mp4,.mov,.webm,.mkv,.ts,.9f" hidden />
           <div id="source-pill" class="source-pill">Demo: 9 Fingers Dancer</div>
         </div>
         <div class="grid-2">
@@ -169,12 +178,15 @@ appRoot.innerHTML = `
             </select>
           </div>
           <div class="field">
-            <div class="field-row"><label for="sel-res">Grid Size</label></div>
+            <div class="field-row">
+              <label for="sel-res">Detail Grid</label>
+              <span id="val-grid-dim" class="val">320×200</span>
+            </div>
             <select id="sel-res">
-              <option value="256x160">256×160 (Tiny)</option>
-              <option value="320x200" selected>320×200 (Amiga)</option>
-              <option value="320x240">320×240 (4:3)</option>
-              <option value="480x300">480×300 (HD)</option>
+              <option value="240">240px (Ultra-Tiny)</option>
+              <option value="320" selected>320px (Balanced)</option>
+              <option value="420">420px (Crisp)</option>
+              <option value="512">512px (Fine HD)</option>
             </select>
           </div>
         </div>
@@ -192,17 +204,18 @@ appRoot.innerHTML = `
         <div class="field">
           <label for="sel-seg">Method</label>
           <select id="sel-seg">
-            <option value="luma-silhouette">Luma Silhouette (Instant / High-Contrast)</option>
-            <option value="ai-webgpu">AI Subject Cutout (WebGPU / Transformers.js)</option>
-            <option value="cel-bands">Multi-Band Cel Posterize (Another World)</option>
+            <option value="color-cel" selected>Graphic Color Rotoscope (K-Means++ · Best for Real Video)</option>
+            <option value="ai-webgpu">AI Subject Cutout (WebGPU · RMBG-1.4 / MODNet)</option>
+            <option value="luma-silhouette">Luma Silhouette (High-Contrast Backlit)</option>
+            <option value="cel-bands">Luminance Cel Bands (Monochrome Tiers)</option>
             <option value="diff-key">Background Difference Key</option>
           </select>
         </div>
         <div class="field" id="row-ai-model" style="display:none;">
           <label for="sel-ai-model">In-Browser AI Model</label>
           <select id="sel-ai-model">
-            <option value="Xenova/modnet">MODNet (Fast, ~25MB, Portrait/Dancer)</option>
-            <option value="briaai/RMBG-1.4">RMBG-1.4 (General Objects, ~45MB)</option>
+            <option value="briaai/RMBG-1.4" selected>RMBG-1.4 (General Objects: Animals, People, Cars)</option>
+            <option value="Xenova/modnet">MODNet (Fast, Human Portraits Only)</option>
           </select>
         </div>
         <div class="field" id="row-threshold">
@@ -214,10 +227,17 @@ appRoot.innerHTML = `
         </div>
         <div class="field" id="row-bands">
           <div class="field-row">
-            <label for="rng-bands">Tone Bands</label>
-            <span id="val-bands" class="val">1</span>
+            <label for="rng-bands">Colors / Bands</label>
+            <span id="val-bands" class="val">8</span>
           </div>
-          <input id="rng-bands" type="range" min="1" max="4" step="1" value="1" />
+          <input id="rng-bands" type="range" min="1" max="12" step="1" value="8" />
+        </div>
+        <div class="field">
+          <div class="field-row">
+            <label for="rng-blur">Edge-Preserving Smooth</label>
+            <span id="val-blur" class="val">2</span>
+          </div>
+          <input id="rng-blur" type="range" min="0" max="3" step="1" value="2" />
         </div>
         <label class="checkbox-row">
           <span>Invert Silhouette</span>
@@ -238,27 +258,27 @@ appRoot.innerHTML = `
         <div class="field">
           <div class="field-row">
             <label for="rng-eps">Simplification (ε)</label>
-            <span id="val-eps" class="val">2.0 px</span>
+            <span id="val-eps" class="val">1.0 px</span>
           </div>
-          <input id="rng-eps" type="range" min="0.6" max="6" step="0.2" value="2.0" />
+          <input id="rng-eps" type="range" min="0.4" max="5" step="0.2" value="1.0" />
         </div>
         <div class="field">
           <div class="field-row">
             <label for="rng-area">Min Island Area</label>
-            <span id="val-area" class="val">36 px²</span>
+            <span id="val-area" class="val">10 px²</span>
           </div>
-          <input id="rng-area" type="range" min="8" max="200" step="4" value="36" />
+          <input id="rng-area" type="range" min="4" max="150" step="2" value="10" />
         </div>
         <div class="field">
           <div class="field-row">
             <label for="rng-smooth">Chaikin Corner Smoothing</label>
-            <span id="val-smooth" class="val">1 pass</span>
+            <span id="val-smooth" class="val">0 passes</span>
           </div>
-          <input id="rng-smooth" type="range" min="0" max="2" step="1" value="1" />
+          <input id="rng-smooth" type="range" min="0" max="2" step="1" value="0" />
         </div>
         <label class="checkbox-row">
-          <span>Morph Vertex Lock (Continuous P-Frames)</span>
-          <input id="chk-morph-lock" type="checkbox" checked />
+          <span>Morph Vertex Lock (Ultra-Compact P-Frames)</span>
+          <input id="chk-morph-lock" type="checkbox" />
         </label>
         <div class="field" id="row-morph-verts">
           <div class="field-row">
@@ -295,9 +315,9 @@ appRoot.innerHTML = `
         </div>
         <div class="btn-group">
           <button id="tog-interp" class="active" title="Interpolate vertices at 60fps between vector keyframes">60fps Morph</button>
-          <button id="tog-curves" class="active" title="Quadratic midpoint smoothing on playback">Smooth Curves</button>
-          <button id="tog-trails" class="active" title="Spaceballs chromatic echo trails">Echo Trails</button>
-          <button id="tog-crt" class="active" title="Subtle Amiga CRT scanlines">CRT</button>
+          <button id="tog-curves" title="Quadratic midpoint smoothing on playback">Smooth Curves</button>
+          <button id="tog-trails" title="Spaceballs chromatic echo trails">Echo Trails</button>
+          <button id="tog-crt" title="Subtle Amiga CRT scanlines">CRT</button>
           <button id="tog-verts" title="Overlay matched vertices and holes">Vertices</button>
           <button id="tog-wire" title="Wireframe outlines only">Wireframe</button>
         </div>
@@ -358,13 +378,34 @@ appRoot.innerHTML = `
       </div>
 
       <div class="export-bar">
-        <span class="hint">Export continuous vector movie:</span>
-        <div class="export-buttons">
-          <button id="btn-exp-9f" class="accent">⬇ .9f Binary</button>
-          <button id="btn-exp-svg" class="primary">⬇ Standalone 60fps .svg</button>
-          <button id="btn-exp-smil">⬇ Pure SMIL .svg (Zero-JS)</button>
-          <button id="btn-exp-frame">⬇ Current Frame .svg</button>
-          <button id="btn-exp-webm">⏺ Record .webm Loop</button>
+        <div class="export-group">
+          <span class="hint">Vector exports:</span>
+          <div class="export-buttons">
+            <button id="btn-exp-9f" class="accent">⬇ .9f Binary</button>
+            <button id="btn-exp-svg" class="primary">⬇ Standalone 60fps .svg</button>
+            <button id="btn-exp-smil">⬇ Pure SMIL .svg</button>
+            <button id="btn-exp-frame">⬇ Frame .svg</button>
+          </div>
+        </div>
+        <div class="export-group">
+          <span class="hint">Mediabunny video export:</span>
+          <div class="export-buttons">
+            <select id="sel-exp-fmt" style="width:92px;" title="Output video container format">
+              <option value="mp4" selected>MP4 (AVC)</option>
+              <option value="webm">WebM (VP9)</option>
+              <option value="mov">MOV</option>
+            </select>
+            <select id="sel-exp-fps" style="width:78px;" title="Output video frame rate">
+              <option value="30">30 fps</option>
+              <option value="60" selected>60 fps</option>
+            </select>
+            <select id="sel-exp-scale" style="width:86px;" title="Vector upscale factor">
+              <option value="2">2× Scale</option>
+              <option value="3">3× Scale</option>
+              <option value="4" selected>4× HD</option>
+            </select>
+            <button id="btn-exp-video" class="primary">🎬 Export Video</button>
+          </div>
         </div>
       </div>
     </section>
@@ -387,6 +428,7 @@ const el = {
   inpDur: document.getElementById('inp-dur') as HTMLInputElement,
   selFps: document.getElementById('sel-fps') as HTMLSelectElement,
   selRes: document.getElementById('sel-res') as HTMLSelectElement,
+  valGridDim: document.getElementById('val-grid-dim') as HTMLSpanElement,
   selSeg: document.getElementById('sel-seg') as HTMLSelectElement,
   rowAiModel: document.getElementById('row-ai-model') as HTMLDivElement,
   selAiModel: document.getElementById('sel-ai-model') as HTMLSelectElement,
@@ -396,6 +438,8 @@ const el = {
   rowBands: document.getElementById('row-bands') as HTMLDivElement,
   rngBands: document.getElementById('rng-bands') as HTMLInputElement,
   valBands: document.getElementById('val-bands') as HTMLSpanElement,
+  rngBlur: document.getElementById('rng-blur') as HTMLInputElement,
+  valBlur: document.getElementById('val-blur') as HTMLSpanElement,
   chkInvert: document.getElementById('chk-invert') as HTMLInputElement,
   rngTemp: document.getElementById('rng-temp') as HTMLInputElement,
   valTemp: document.getElementById('val-temp') as HTMLSpanElement,
@@ -443,7 +487,10 @@ const el = {
   btnExpSvg: document.getElementById('btn-exp-svg') as HTMLButtonElement,
   btnExpSmil: document.getElementById('btn-exp-smil') as HTMLButtonElement,
   btnExpFrame: document.getElementById('btn-exp-frame') as HTMLButtonElement,
-  btnExpWebm: document.getElementById('btn-exp-webm') as HTMLButtonElement,
+  selExpFmt: document.getElementById('sel-exp-fmt') as HTMLSelectElement,
+  selExpFps: document.getElementById('sel-exp-fps') as HTMLSelectElement,
+  selExpScale: document.getElementById('sel-exp-scale') as HTMLSelectElement,
+  btnExpVideo: document.getElementById('btn-exp-video') as HTMLButtonElement,
 };
 
 const srcCtx = el.canvasSource.getContext('2d')!;
@@ -462,6 +509,11 @@ for (const preset of STUDIO_PRESETS) {
     Object.assign(state.settings, preset.patch);
     const pal = getPalettePreset(state.settings.paletteId);
     state.backdrop = pal.backdrop;
+    const isSilhouette = state.settings.bands === 1;
+    state.motionTrails = isSilhouette;
+    state.smoothCurves = isSilhouette;
+    el.togTrails.classList.toggle('active', state.motionTrails);
+    el.togCurves.classList.toggle('active', state.smoothCurves);
     syncControlsFromState();
     void processCurrentSource(true);
   });
@@ -476,24 +528,38 @@ for (const pal of PALETTE_PRESETS) {
 }
 
 function renderPaletteSwatches() {
-  const pal = getPalettePreset(state.settings.paletteId);
-  el.paletteSwatches.innerHTML = pal.colors
-    .map((c, i) => `<div class="swatch" style="background:${c}" title="${i === 0 ? 'Background' : `Band ${i}`}: ${c}"></div>`)
+  const colors = state.movie?.palette ?? resolveMoviePalette(state.sourcePalette, state.settings.paletteId);
+  el.paletteSwatches.innerHTML = colors
+    .map((c, i) => `<div class="swatch" style="background:${c}" title="${i === 0 ? 'Background' : `Layer ${i}`}: ${c}"></div>`)
     .join('');
 }
 
+function updateAspectMatchedDimensions() {
+  const dims = computeWorkingDimensions(
+    state.sourceInfo.naturalWidth,
+    state.sourceInfo.naturalHeight,
+    state.settings.maxDimension,
+  );
+  state.settings.width = dims.width;
+  state.settings.height = dims.height;
+}
+
 function syncControlsFromState() {
+  updateAspectMatchedDimensions();
   const s = state.settings;
   el.inpStart.value = String(s.startTime);
   el.inpDur.value = String(s.duration);
   el.selFps.value = String(s.fps);
-  el.selRes.value = `${s.width}x${s.height}`;
+  el.selRes.value = String(s.maxDimension);
+  el.valGridDim.textContent = `${s.width}×${s.height}`;
   el.selSeg.value = s.segmentation;
   el.selAiModel.value = s.aiModel;
   el.rngThresh.value = String(s.threshold);
   el.valThresh.textContent = s.threshold < 0 ? 'Auto (Otsu)' : String(s.threshold);
   el.rngBands.value = String(s.bands);
   el.valBands.textContent = String(s.bands);
+  el.rngBlur.value = String(s.preBlur);
+  el.valBlur.textContent = String(s.preBlur);
   el.chkInvert.checked = s.invert;
   el.rngTemp.value = String(s.temporalSmooth);
   el.valTemp.textContent = s.temporalSmooth.toFixed(2);
@@ -510,10 +576,15 @@ function syncControlsFromState() {
   el.selBackdrop.value = state.backdrop;
 
   el.rowAiModel.style.display = s.segmentation === 'ai-webgpu' ? 'flex' : 'none';
-  el.rowThreshold.style.display = s.segmentation === 'cel-bands' ? 'none' : 'flex';
-  el.rowBands.style.display = s.segmentation === 'cel-bands' || s.segmentation === 'ai-webgpu' ? 'flex' : 'none';
+  el.rowThreshold.style.display = s.segmentation === 'cel-bands' || s.segmentation === 'color-cel' ? 'none' : 'flex';
+  el.rowBands.style.display =
+    s.segmentation === 'color-cel' || s.segmentation === 'cel-bands' || s.segmentation === 'ai-webgpu'
+      ? 'flex'
+      : 'none';
   el.rowMorphVerts.style.display = s.morphLock ? 'flex' : 'none';
-  el.sourcePill.textContent = state.sourceInfo.name;
+  el.sourcePill.textContent = state.sourceInfo.codecInfo
+    ? `${state.sourceInfo.name} (${state.sourceInfo.codecInfo})`
+    : state.sourceInfo.name;
   renderPaletteSwatches();
 }
 
@@ -561,6 +632,7 @@ async function processCurrentSource(forceExtract = false) {
   state.busy = true;
   el.btnProcess.disabled = true;
 
+  updateAspectMatchedDimensions();
   const s = state.settings;
   const extractKey = `${state.sourceInfo.kind}|${state.sourceInfo.name}|${s.startTime}|${s.duration}|${s.fps}|${s.width}x${s.height}`;
 
@@ -594,8 +666,8 @@ async function processCurrentSource(forceExtract = false) {
       lastExtractKey = extractKey;
     }
 
-    // Resize display canvases cleanly to 2× working resolution (crisp high-DPI vector output)
-    const displayScale = Math.max(2, Math.floor(640 / s.width));
+    // Resize display canvases cleanly while keeping exact aspect ratio!
+    const displayScale = Math.max(2, Math.floor(640 / Math.max(s.width, s.height)));
     el.canvasVector.width = s.width * displayScale;
     el.canvasVector.height = s.height * displayScale;
     el.canvasSource.width = s.width * displayScale;
@@ -610,11 +682,13 @@ async function processCurrentSource(forceExtract = false) {
 
     state.movie = output.movie;
     state.segmentedFrames = output.segmented;
+    state.sourcePalette = output.sourcePalette;
     state.stats = output.stats;
     state.compressedBinary = output.compressedBinary;
     state.lastElapsedMs = output.elapsedMs;
     state.frameFloat = 0;
 
+    renderPaletteSwatches();
     updateStatsUI();
     setProgress(false);
   } catch (err) {
@@ -631,11 +705,19 @@ async function processCurrentSource(forceExtract = false) {
   }
 }
 
+function disposeLoadedVideo() {
+  if (state.loadedVideo) {
+    state.loadedVideo.dispose();
+    state.loadedVideo = null;
+  }
+}
+
 async function handleFile(file: File) {
   const lower = file.name.toLowerCase();
 
   // Direct .9f playback import!
   if (lower.endsWith('.9f')) {
+    disposeLoadedVideo();
     const bytes = new Uint8Array(await file.arrayBuffer());
     const movie = await decode9F(bytes);
     const { stats, compressedBinary } = await computeCompressionStats(movie);
@@ -663,57 +745,49 @@ async function handleFile(file: File) {
     return;
   }
 
-  const url = URL.createObjectURL(file);
-
   if (file.type.startsWith('image/')) {
-    state.loadedVideo = null;
+    disposeLoadedVideo();
+    const url = URL.createObjectURL(file);
     state.loadedImageUrl = url;
-    state.sourceInfo = {
-      kind: 'image',
-      name: `Image: ${file.name}`,
-      duration: 1,
-      naturalWidth: 320,
-      naturalHeight: 200,
-      byteSize: file.size,
-      url,
-    };
+    state.sourceInfo = await probeImage(url, `Image: ${file.name}`, file.size);
     syncControlsFromState();
     await processCurrentSource(true);
     return;
   }
 
-  // Video file
-  const { video, info } = await probeVideo(url, file.name, file.size);
-  state.loadedVideo = video;
-  state.loadedImageUrl = null;
-  state.sourceInfo = info;
-  state.settings.startTime = 0;
-  state.settings.duration = Math.min(5, Math.max(1, Math.floor(info.duration)));
-  syncControlsFromState();
-  await processCurrentSource(true);
+  // Video file via Mediabunny (MP4, MOV, WebM, MKV, MPEG-TS)
+  disposeLoadedVideo();
+  setProgress(true, 'Probing video via Mediabunny…', 0.1, file.name);
+  try {
+    const handle = await openVideoSource(file, file.name, file.size);
+    state.loadedVideo = handle;
+    state.loadedImageUrl = null;
+    state.sourceInfo = handle.info;
+    state.settings.startTime = 0;
+    state.settings.duration = Math.min(5, Math.max(1, Math.floor(handle.info.duration)));
+    syncControlsFromState();
+    await processCurrentSource(true);
+  } catch (err) {
+    console.error(err);
+    setProgress(true, 'Import Error', 1, (err as Error).message || String(err));
+    setTimeout(() => setProgress(false), 3200);
+  }
 }
 
 async function loadLocalInputFile(filename: string) {
   const url = `/local-input/${encodeURIComponent(filename)}`;
+  disposeLoadedVideo();
   if (/\.(png|jpe?g|webp)$/i.test(filename)) {
-    state.loadedVideo = null;
     state.loadedImageUrl = url;
-    state.sourceInfo = {
-      kind: 'image',
-      name: `Local: input/${filename}`,
-      duration: 1,
-      naturalWidth: 320,
-      naturalHeight: 200,
-      byteSize: 0,
-      url,
-    };
+    state.sourceInfo = await probeImage(url, `Local: input/${filename}`);
   } else {
-    const { video, info } = await probeVideo(url, `input/${filename}`);
-    state.loadedVideo = video;
+    setProgress(true, 'Probing video via Mediabunny…', 0.1, `input/${filename}`);
+    const handle = await openVideoSource(url, `input/${filename}`);
+    state.loadedVideo = handle;
     state.loadedImageUrl = null;
-    state.sourceInfo = info;
+    state.sourceInfo = handle.info;
     state.settings.startTime = 0;
-    state.settings.duration = Math.min(4, Math.max(1, Math.floor(info.duration)));
+    state.settings.duration = Math.min(4, Math.max(1, Math.floor(handle.info.duration)));
   }
   syncControlsFromState();
   await processCurrentSource(true);
@@ -761,7 +835,7 @@ el.dropzone.addEventListener('drop', (e) => {
 });
 
 el.btnLoadDemo.addEventListener('click', () => {
-  state.loadedVideo = null;
+  disposeLoadedVideo();
   state.loadedImageUrl = null;
   state.sourceInfo = {
     kind: 'synthetic',
@@ -791,17 +865,22 @@ el.selFps.addEventListener('change', () => {
   state.settings.fps = parseInt(el.selFps.value, 10) || 12;
 });
 el.selRes.addEventListener('change', () => {
-  const [w, h] = el.selRes.value.split('x').map((v) => parseInt(v, 10));
-  state.settings.width = w || 320;
-  state.settings.height = h || 200;
+  state.settings.maxDimension = parseInt(el.selRes.value, 10) || 320;
+  syncControlsFromState();
 });
 
 el.selSeg.addEventListener('change', () => {
   state.settings.segmentation = el.selSeg.value as SegmentationMode;
-  if (state.settings.segmentation === 'cel-bands' && state.settings.bands < 2) {
-    state.settings.bands = 3;
+  if (state.settings.segmentation === 'color-cel' && state.settings.bands < 4) {
+    state.settings.bands = 8;
+  } else if (state.settings.segmentation === 'cel-bands' && state.settings.bands < 2) {
+    state.settings.bands = 4;
   }
   syncControlsFromState();
+});
+el.rngBlur.addEventListener('input', () => {
+  state.settings.preBlur = parseInt(el.rngBlur.value, 10);
+  el.valBlur.textContent = String(state.settings.preBlur);
 });
 el.selAiModel.addEventListener('change', () => {
   state.settings.aiModel = el.selAiModel.value as PipelineSettings['aiModel'];
@@ -848,14 +927,16 @@ el.selPalette.addEventListener('change', () => {
   const pal = getPalettePreset(state.settings.paletteId);
   state.backdrop = pal.backdrop;
   el.selBackdrop.value = state.backdrop;
-  renderPaletteSwatches();
   if (state.movie) {
-    state.movie.palette = pal.colors.slice();
+    state.movie.palette = resolveMoviePalette(state.sourcePalette, state.settings.paletteId);
+    renderPaletteSwatches();
     void computeCompressionStats(state.movie).then(({ stats, compressedBinary }) => {
       state.stats = stats;
       state.compressedBinary = compressedBinary;
       updateStatsUI();
     });
+  } else {
+    renderPaletteSwatches();
   }
 });
 
@@ -935,35 +1016,61 @@ el.btnExpFrame.addEventListener('click', () => {
   downloadBlob(new Blob([svg], { type: 'image/svg+xml' }), `9fingers-frame-${idx}.svg`);
 });
 
-el.btnExpWebm.addEventListener('click', async () => {
-  if (!state.movie || typeof MediaRecorder === 'undefined') return;
-  const durationMs = Math.max(1000, (state.movie.frames.length / Math.max(1, state.movie.fps)) * 1000);
-  const stream = el.canvasVector.captureStream(60);
-  const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-    ? 'video/webm;codecs=vp9'
-    : 'video/webm';
-  const recorder = new MediaRecorder(stream, { mimeType, videoBitsPerSecond: 4_000_000 });
-  const chunks: Blob[] = [];
-  recorder.ondataavailable = (ev) => {
-    if (ev.data.size > 0) chunks.push(ev.data);
-  };
-  const prevPlaying = state.playing;
-  state.frameFloat = 0;
-  state.playing = true;
-  el.btnExpWebm.disabled = true;
-  el.btnExpWebm.textContent = '⏺ Recording…';
+el.btnExpVideo.addEventListener('click', async () => {
+  if (!state.movie || state.busy) return;
+  const ac = new AbortController();
+  state.abortController = ac;
+  state.busy = true;
+  el.btnExpVideo.disabled = true;
 
-  recorder.start();
-  await new Promise((r) => setTimeout(r, durationMs + 120));
-  await new Promise<void>((resolve) => {
-    recorder.onstop = () => resolve();
-    recorder.stop();
-  });
+  const format = el.selExpFmt.value as VideoExportFormat;
+  const fps = parseInt(el.selExpFps.value, 10) || 60;
+  const scale = parseInt(el.selExpScale.value, 10) || 4;
 
-  state.playing = prevPlaying;
-  el.btnExpWebm.disabled = false;
-  el.btnExpWebm.textContent = '⏺ Record .webm Loop';
-  downloadBlob(new Blob(chunks, { type: mimeType }), '9fingers-loop.webm');
+  try {
+    setProgress(true, `Initializing Mediabunny ${format.toUpperCase()} encoder…`, 0.02);
+    const result = await exportVideoWithMediabunny(
+      state.movie,
+      {
+        format,
+        fps,
+        scale,
+        loops: 1,
+        quality: 'high',
+        render: {
+          interpolate: state.interpolate,
+          smoothCurves: state.smoothCurves,
+          wireframe: state.wireframe,
+          showVertices: state.showVertices,
+          crtScanlines: state.crtScanlines,
+          motionTrails: state.motionTrails,
+          backdrop: state.backdrop,
+        },
+      },
+      (stage, p, detail) => setProgress(true, stage, p, detail),
+      ac.signal,
+    );
+
+    downloadBlob(result.blob, result.filename);
+    setProgress(
+      true,
+      `Exported ${result.filename}`,
+      1,
+      `${formatBytes(result.blob.size)} · ${result.codec} · ${result.frameCount} frames in ${Math.round(result.elapsedMs)} ms`,
+    );
+    setTimeout(() => setProgress(false), 1800);
+  } catch (err) {
+    if ((err as Error).name !== 'AbortError') {
+      console.error(err);
+      setProgress(true, 'Export Error', 1, (err as Error).message || String(err));
+      setTimeout(() => setProgress(false), 3500);
+    } else {
+      setProgress(false);
+    }
+  } finally {
+    state.busy = false;
+    el.btnExpVideo.disabled = false;
+  }
 });
 
 // ============================================================================

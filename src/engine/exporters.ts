@@ -74,6 +74,7 @@ const bandEls=[];
 for(let c=1;c<pal.length;c++){
   const el=document.createElementNS(NS,"path");
   el.setAttribute("fill",pal[c]);el.setAttribute("fill-rule","evenodd");
+  if(pal.length>2){el.setAttribute("stroke",pal[c]);el.setAttribute("stroke-width","0.7");el.setAttribute("stroke-linejoin","round");}
   root.appendChild(el);bandEls[c]=el;
 }
 let t0=performance.now();
@@ -223,10 +224,13 @@ export function exportSingleFrameSvg(movie: VectorMovie, frameIndex: number): st
   }
 
   const paths: string[] = [];
+  const multi = movie.palette.length > 2;
   for (let b = 1; b < movie.palette.length; b++) {
     const d = byBand.get(b);
     if (d) {
-      paths.push(`  <path fill="${movie.palette[b]}" fill-rule="evenodd" d="${d}"/>`);
+      const col = movie.palette[b];
+      const seamAttr = multi ? ` stroke="${col}" stroke-width="0.7" stroke-linejoin="round"` : '';
+      paths.push(`  <path fill="${col}"${seamAttr} fill-rule="evenodd" d="${d}"/>`);
     }
   }
 

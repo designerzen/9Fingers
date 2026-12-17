@@ -112,15 +112,16 @@ export function trackAndStabilizeFrames(
     const prevFrame = fIdx > 0 ? frames[fIdx - 1] : null;
     const isKeyframe = fIdx === 0 || (settings.keyframeInterval > 0 && fIdx % settings.keyframeInterval === 0);
 
-    // Prepare contours (optionally resample to fixed morph vertex budget)
+    // Prepare contours (if morphLock is on, scale vertex count by perimeter so tiny details
+    // like wheels/eyes aren't bloated and large silhouettes keep sharp detail!)
     const prepared: Contour[] = raw.contours.map((c) => {
       let pts = c.points;
       if (settings.morphLock) {
-        // Scale vertex count proportionally for small shapes/holes while keeping a stable bucket
-        const absArea = Math.abs(c.area);
-        const targetN = absArea < settings.minArea * 3
-          ? Math.max(12, Math.round(settings.morphVertices * 0.5))
-          : settings.morphVertices;
+        const perim = polygonPerimeter(pts);
+        const targetN = Math.max(
+          10,
+          Math.min(settings.morphVertices, Math.round(perim / 5)),
+        );
         pts = resampleClosedPolygon(pts, targetN);
       }
       pts = canonicalizeStart(pts);
@@ -336,6 +337,17 @@ function scaleAroundCentroid(pts: Point[], c: Point, scale: number): Point[] {
     x: c.x + (p.x - c.x) * scale,
     y: c.y + (p.y - c.y) * scale,
   }));
+}
+
+function polygonPerimeter(pts: Point[]): number {
+  let len = 0;
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % n];
+    len += Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  return len;
 }
 
 function bboxIoU(

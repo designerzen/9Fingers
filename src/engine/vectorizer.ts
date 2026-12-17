@@ -36,18 +36,14 @@ export function vectorizeSegmentedFrame(
   seg: SegmentedFrame,
   settings: PipelineSettings,
 ): Contour[] {
-  const { width, height, labels, maxBand } = seg;
+  const { width, height, labels, maxBand, stackedBands } = seg;
   const contours: Contour[] = [];
-
-  // For cel-bands, we stack bands bottom-up (painter's algorithm):
-  // Band b includes pixels with label >= b so layers overlap cleanly with zero hairline cracks!
-  const isStacked = maxBand > 1;
 
   for (let band = 1; band <= maxBand; band++) {
     const mask = new Uint8Array(width * height);
     let fgCount = 0;
     for (let i = 0; i < labels.length; i++) {
-      const active = isStacked ? labels[i] >= band : labels[i] === band;
+      const active = stackedBands ? labels[i] >= band : labels[i] === band;
       if (active) {
         mask[i] = 1;
         fgCount++;

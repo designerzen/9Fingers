@@ -20,6 +20,8 @@ import {
 } from '../src/engine/codec';
 import { exportPureSmilSvg, exportSingleFrameSvg, exportStandaloneAnimatedSvg } from '../src/engine/exporters';
 import { DEFAULT_SETTINGS } from '../src/engine/palettes';
+import { computeWorkingDimensions } from '../src/engine/videoIngest';
+import { segmentFrames } from '../src/engine/segmentation';
 import type { VectorMovie } from '../src/engine/types';
 
 function makeRingMask(w: number, h: number, cx: number, cy: number, rOuter: number, rInner: number): Uint8Array {
@@ -42,7 +44,6 @@ describe('9Fingers Polygon Vectorizer', () => {
 
     expect(loops.length).toBe(2);
     const areas = loops.map(signedPolygonArea).sort((a, b) => a - b);
-    // Hole has negative area, outer contour has positive area
     expect(areas[0]).toBeLessThan(-250);
     expect(areas[1]).toBeGreaterThan(1200);
   });
@@ -60,6 +61,37 @@ describe('9Fingers Polygon Vectorizer', () => {
   });
 });
 
+describe('9Fingers Color-Cel & Aspect Ratio', () => {
+  it('preserves portrait and landscape aspect ratios with zero black bars and separates equal-luminance colors', async () => {
+    const portrait = computeWorkingDimensions(720, 1280, 320);
+    expect(portrait.width).toBe(180);
+    expect(portrait.height).toBe(320);
+
+    const w = 64;
+    const h = 64;
+    const rgba = new Uint8ClampedArray(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const o = (y * w + x) * 4;
+        const inSubject = Math.hypot(x - 32, y - 32) < 16;
+        if (inSubject) {
+          rgba[o] = 210; rgba[o + 1] = 165; rgba[o + 2] = 115; rgba[o + 3] = 255;
+        } else {
+          rgba[o] = 158; rgba[o + 1] = 162; rgba[o + 2] = 168; rgba[o + 3] = 255;
+        }
+      }
+    }
+
+    const seg = await segmentFrames(
+      [{ index: 0, time: 0, imageData: { data: rgba, width: w, height: h, colorSpace: 'srgb' } as ImageData }],
+      { ...DEFAULT_SETTINGS, width: w, height: h, segmentation: 'color-cel', bands: 3, preBlur: 1 },
+    );
+    expect(seg.frames.length).toBe(1);
+    expect(seg.frames[0].labels[2 * w + 2]).toBe(0);
+    expect(seg.frames[0].labels[32 * w + 32]).toBeGreaterThan(0);
+  });
+});
+
 describe('9Fingers Temporal Continuity & Morphing', () => {
   it('alignPolygonRotation removes cyclic vertex shift to prevent morph twist', () => {
     const square = [
@@ -68,7 +100,6 @@ describe('9Fingers Temporal Continuity & Morphing', () => {
       { x: 50, y: 50 },
       { x: 10, y: 50 },
     ];
-    // Shifted by 2 vertices and translated slightly right
     const movedShifted = [
       { x: 54, y: 50 },
       { x: 14, y: 50 },
@@ -85,7 +116,7 @@ describe('9Fingers Temporal Continuity & Morphing', () => {
     const rawFrames = [0, 1, 2, 3].map((i) => {
       const mask = makeRingMask(128, 128, 40 + i * 8, 64, 22, 0);
       const contours = vectorizeSegmentedFrame(
-        { index: i, time: i / 12, width: 128, height: 128, labels: mask, alphaMask: mask, maxBand: 1 },
+        { index: i, time: i / 12, width: 128, height: 128, labels: mask, alphaMask: mask, maxBand: 1, stackedBands: false },
         settings,
       );
       return { index: i, time: i / 12, contours };
@@ -95,10 +126,10 @@ describe('9Fingers Temporal Continuity & Morphing', () => {
     expect(tracked.length).toBe(4);
     const id0 = tracked[0].contours[0].trackId;
     expect(id0).toBeGreaterThan(0);
-    // Same trackId should persist across all 4 frames!
+    const expectedVerts = tracked[0].contours[0].points.length;
     for (let i = 1; i < tracked.length; i++) {
       expect(tracked[i].contours[0].trackId).toBe(id0);
-      expect(tracked[i].contours[0].points.length).toBe(24);
+      expect(tracked[i].contours[0].points.length).toBe(expectedVerts);
     }
 
     const movie: VectorMovie = {
@@ -113,9 +144,9 @@ describe('9Fingers Temporal Continuity & Morphing', () => {
 
     const mid = evaluateMovieAtFrame(movie, 0.5, true);
     expect(mid.length).toBe(1);
-    const avgX0 = tracked[0].contours[0].points.reduce((s, p) => s + p.x, 0) / 24;
-    const avgX1 = tracked[1].contours[0].points.reduce((s, p) => s + p.x, 0) / 24;
-    const avgXMid = mid[0].points.reduce((s, p) => s + p.x, 0) / 24;
+    const avgX0 = tracked[0].contours[0].points.reduce((s, p) => s + p.x, 0) / expectedVerts;
+    const avgX1 = tracked[1].contours[0].points.reduce((s, p) => s + p.x, 0) / expectedVerts;
+    const avgXMid = mid[0].points.reduce((s, p) => s + p.x, 0) / expectedVerts;
     expect(avgXMid).toBeCloseTo((avgX0 + avgX1) / 2, 1);
   });
 
@@ -138,7 +169,7 @@ describe('9Fingers .9f Binary Codec & Exporters', () => {
       const cy = 50 + Math.cos(i * 0.4) * 10;
       const mask = makeRingMask(160, 100, cx, cy, 24, 8);
       const contours = vectorizeSegmentedFrame(
-        { index: i, time: i / 12, width: 160, height: 100, labels: mask, alphaMask: mask, maxBand: 1 },
+        { index: i, time: i / 12, width: 160, height: 100, labels: mask, alphaMask: mask, maxBand: 1, stackedBands: false },
         settings,
       );
       return { index: i, time: i / 12, contours };
@@ -178,7 +209,6 @@ describe('9Fingers .9f Binary Codec & Exporters', () => {
     expect(stats.binaryCompressedBytes).toBeLessThan(stats.rawSvgBytes);
     expect(stats.ratioVsRawSvg).toBeGreaterThan(4);
 
-    // Exporters produce valid SVG documents
     const standaloneSvg = await exportStandaloneAnimatedSvg(movie);
     expect(standaloneSvg).toContain('<svg');
     expect(standaloneSvg).toContain('DecompressionStream');
@@ -188,5 +218,40 @@ describe('9Fingers .9f Binary Codec & Exporters', () => {
 
     const singleSvg = exportSingleFrameSvg(movie, 0);
     expect(singleSvg).toContain('fill-rule="evenodd"');
+  });
+});
+
+describe('Mediabunny Integration', () => {
+  it('exposes valid MP4, WebM, and MOV container formats and probes local MP4 tracks', async () => {
+    const fs = await import('node:fs');
+    const path = await import('node:path');
+    const {
+      ALL_FORMATS,
+      BufferSource,
+      Input,
+      MovOutputFormat,
+      Mp4OutputFormat,
+      WebMOutputFormat,
+    } = await import('mediabunny');
+
+    expect(new Mp4OutputFormat({ fastStart: 'in-memory' }).getSupportedVideoCodecs()).toContain('avc');
+    expect(new WebMOutputFormat().getSupportedVideoCodecs()).toContain('vp9');
+    expect(new MovOutputFormat({ fastStart: 'in-memory' }).fileExtension).toBe('.mov');
+
+    const samplePath = path.resolve(process.cwd(), 'input/test.mp4');
+    if (fs.existsSync(samplePath)) {
+      const buf = fs.readFileSync(samplePath);
+      const input = new Input({ source: new BufferSource(buf), formats: ALL_FORMATS });
+      try {
+        const track = await input.getPrimaryVideoTrack();
+        expect(track).not.toBeNull();
+        expect(track!.displayWidth).toBeGreaterThan(0);
+        expect(track!.displayHeight).toBeGreaterThan(0);
+        const dur = await input.computeDuration([track!]);
+        expect(dur).toBeGreaterThan(0);
+      } finally {
+        input.dispose();
+      }
+    }
   });
 });

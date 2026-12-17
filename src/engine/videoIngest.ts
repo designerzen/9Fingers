@@ -1,3 +1,11 @@
+import {
+  ALL_FORMATS,
+  BlobSource,
+  CanvasSink,
+  Input,
+  UrlSource,
+  type InputVideoTrack,
+} from 'mediabunny';
 import type { ExtractedFrame, ProgressCallback } from './types';
 
 export interface MediaSourceInfo {
@@ -8,12 +16,199 @@ export interface MediaSourceInfo {
   naturalHeight: number;
   byteSize: number;
   url?: string;
+  /** Container/codec summary detected by Mediabunny (e.g. "MP4 · avc"). */
+  codecInfo?: string;
+  decoderEngine?: 'mediabunny' | 'html-video';
+}
+
+export interface LoadedVideoHandle {
+  info: MediaSourceInfo;
+  /** Mediabunny Input + primary video track (preferred WebCodecs path). */
+  mbInput?: Input;
+  mbVideoTrack?: InputVideoTrack;
+  /** Fallback HTMLVideoElement when WebCodecs cannot decode the track. */
+  htmlVideo?: HTMLVideoElement;
+  dispose: () => void;
 }
 
 /**
- * Loads metadata for a video File or URL.
+ * Computes aspect-ratio-preserving working dimensions (even integers >= 16)
+ * so portrait, square, and widescreen sources NEVER get black letterbox/pillarbox bars!
  */
-export async function probeVideo(url: string, name: string, byteSize = 0): Promise<{
+export function computeWorkingDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxDimension: number,
+): { width: number; height: number } {
+  const nw = Math.max(1, naturalWidth || 320);
+  const nh = Math.max(1, naturalHeight || 200);
+  const scale = maxDimension / Math.max(nw, nh);
+  const width = Math.max(16, Math.round((nw * scale) / 2) * 2);
+  const height = Math.max(16, Math.round((nh * scale) / 2) * 2);
+  return { width, height };
+}
+
+/**
+ * Opens a video File/Blob or URL with Mediabunny (MP4, MOV, WebM, MKV, MPEG-TS),
+ * falling back to HTMLVideoElement if WebCodecs decoding is unavailable.
+ */
+export async function openVideoSource(
+  source: File | string,
+  name: string,
+  byteSize = 0,
+): Promise<LoadedVideoHandle> {
+  const objectUrl = typeof source === 'string' ? source : URL.createObjectURL(source);
+  const ownsObjectUrl = typeof source !== 'string';
+
+  // 1. Try Mediabunny WebCodecs demuxer + decoder first
+  if (typeof VideoDecoder !== 'undefined') {
+    let input: Input | undefined;
+    try {
+      const mbSource = typeof source === 'string' ? new UrlSource(source) : new BlobSource(source);
+      input = new Input({ source: mbSource, formats: ALL_FORMATS });
+
+      const videoTrack = await input.getPrimaryVideoTrack();
+      if (videoTrack && (await videoTrack.canDecode())) {
+        const duration = await input.computeDuration([videoTrack]);
+        const format = await input.getFormat();
+        const codecLabel = videoTrack.codec ? `${format.name} · ${videoTrack.codec}` : format.name;
+
+        const info: MediaSourceInfo = {
+          kind: 'video',
+          name,
+          duration: Number.isFinite(duration) && duration > 0 ? duration : 4,
+          naturalWidth: videoTrack.displayWidth || videoTrack.codedWidth || 320,
+          naturalHeight: videoTrack.displayHeight || videoTrack.codedHeight || 200,
+          byteSize: typeof source === 'string' ? byteSize : source.size,
+          url: objectUrl,
+          codecInfo: codecLabel,
+          decoderEngine: 'mediabunny',
+        };
+
+        const mbInput = input;
+        return {
+          info,
+          mbInput,
+          mbVideoTrack: videoTrack,
+          dispose: () => {
+            mbInput.dispose();
+            if (ownsObjectUrl) URL.revokeObjectURL(objectUrl);
+          },
+        };
+      }
+      input.dispose();
+    } catch (err) {
+      input?.dispose();
+      console.warn('[9Fingers] Mediabunny probe failed, falling back to <video>:', err);
+    }
+  }
+
+  // 2. Fallback: HTMLVideoElement probing
+  const { video, info } = await probeHtmlVideo(objectUrl, name, byteSize);
+  return {
+    info: { ...info, decoderEngine: 'html-video' },
+    htmlVideo: video,
+    dispose: () => {
+      video.src = '';
+      if (ownsObjectUrl) URL.revokeObjectURL(objectUrl);
+    },
+  };
+}
+
+/**
+ * Extracts evenly spaced frames from a LoadedVideoHandle into working-resolution ImageData.
+ * Uses Mediabunny's CanvasSink (`canvasesAtTimestamps`) for single-pass, frame-accurate WebCodecs decoding.
+ */
+export async function extractVideoFrames(
+  handle: LoadedVideoHandle,
+  opts: {
+    startTime: number;
+    duration: number;
+    fps: number;
+    width: number;
+    height: number;
+  },
+  onProgress?: ProgressCallback,
+  signal?: AbortSignal,
+): Promise<ExtractedFrame[]> {
+  if (handle.mbVideoTrack) {
+    return extractFramesWithMediabunny(handle.mbVideoTrack, handle.info.duration, opts, onProgress, signal);
+  }
+  if (handle.htmlVideo) {
+    return extractFramesWithHtmlVideo(handle.htmlVideo, opts, onProgress, signal);
+  }
+  throw new Error('No readable video track available');
+}
+
+async function extractFramesWithMediabunny(
+  videoTrack: InputVideoTrack,
+  totalDuration: number,
+  opts: {
+    startTime: number;
+    duration: number;
+    fps: number;
+    width: number;
+    height: number;
+  },
+  onProgress?: ProgressCallback,
+  signal?: AbortSignal,
+): Promise<ExtractedFrame[]> {
+  const firstTs = await videoTrack.getFirstTimestamp();
+  const safeStart = Math.max(firstTs, opts.startTime);
+  const availDur = Math.max(0.1, totalDuration - safeStart);
+  const safeDur = Math.min(opts.duration, availDur);
+  const frameCount = Math.max(1, Math.round(safeDur * opts.fps));
+
+  const timestamps: number[] = new Array(frameCount);
+  for (let i = 0; i < frameCount; i++) {
+    timestamps[i] = Math.min(totalDuration - 0.001, safeStart + i / opts.fps);
+  }
+
+  const sink = new CanvasSink(videoTrack, {
+    width: opts.width,
+    height: opts.height,
+    fit: 'fill',
+    poolSize: 2,
+  });
+
+  // Working staging canvas matching exact aspect-preserved width x height (zero black bars)
+  const stage = document.createElement('canvas');
+  stage.width = opts.width;
+  stage.height = opts.height;
+  const ctx = stage.getContext('2d', { willReadFrequently: true });
+  if (!ctx) throw new Error('Canvas 2D context unavailable');
+
+  const frames: ExtractedFrame[] = [];
+  let idx = 0;
+
+  for await (const wrapped of sink.canvasesAtTimestamps(timestamps)) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+
+    if (wrapped) {
+      ctx.drawImage(wrapped.canvas as CanvasImageSource, 0, 0, opts.width, opts.height);
+    } else {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, opts.width, opts.height);
+    }
+
+    frames.push({
+      index: idx,
+      time: idx / opts.fps,
+      imageData: ctx.getImageData(0, 0, opts.width, opts.height),
+    });
+
+    idx++;
+    onProgress?.(
+      'Decoding via Mediabunny (WebCodecs)',
+      idx / frameCount,
+      `Frame ${idx} / ${frameCount}`,
+    );
+  }
+
+  return frames;
+}
+
+async function probeHtmlVideo(url: string, name: string, byteSize = 0): Promise<{
   video: HTMLVideoElement;
   info: MediaSourceInfo;
 }> {
@@ -31,7 +226,7 @@ export async function probeVideo(url: string, name: string, byteSize = 0): Promi
     };
     const onErr = () => {
       cleanup();
-      reject(new Error(`Could not decode video "${name}". Ensure it is a browser-supported MP4/WebM.`));
+      reject(new Error(`Could not decode video "${name}". Ensure it is a browser-supported MP4/WebM/MOV/MKV.`));
     };
     const cleanup = () => {
       video.removeEventListener('loadedmetadata', onLoaded);
@@ -55,10 +250,7 @@ export async function probeVideo(url: string, name: string, byteSize = 0): Promi
   };
 }
 
-/**
- * Extracts evenly spaced frames from an HTMLVideoElement into working-resolution ImageData.
- */
-export async function extractVideoFrames(
+async function extractFramesWithHtmlVideo(
   video: HTMLVideoElement,
   opts: {
     startTime: number;
@@ -80,24 +272,13 @@ export async function extractVideoFrames(
   const frameCount = Math.max(1, Math.round(safeDur * opts.fps));
   const frames: ExtractedFrame[] = [];
 
-  // Aspect-fit letterbox / cover calculation (cover fills the vector canvas cleanly)
-  const vw = video.videoWidth || opts.width;
-  const vh = video.videoHeight || opts.height;
-  const scale = Math.min(opts.width / vw, opts.height / vh);
-  const drawW = vw * scale;
-  const drawH = vh * scale;
-  const drawX = (opts.width - drawW) * 0.5;
-  const drawY = (opts.height - drawH) * 0.5;
-
   for (let i = 0; i < frameCount; i++) {
     if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
     const relTime = i / opts.fps;
     const seekTime = Math.min(video.duration - 0.01, opts.startTime + relTime);
     await seekVideo(video, Math.max(0, seekTime));
 
-    ctx.fillStyle = '#000000';
-    ctx.fillRect(0, 0, opts.width, opts.height);
-    ctx.drawImage(video, drawX, drawY, drawW, drawH);
+    ctx.drawImage(video, 0, 0, opts.width, opts.height);
 
     frames.push({
       index: i,
@@ -127,7 +308,29 @@ function seekVideo(video: HTMLVideoElement, targetTime: number): Promise<void> {
 }
 
 /**
- * Extracts a single static image (optionally with a gentle zoom/pan loop or single frame).
+ * Probes an image URL to discover its exact natural dimensions.
+ */
+export async function probeImage(url: string, name: string, byteSize = 0): Promise<MediaSourceInfo> {
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.src = url;
+  await new Promise<void>((resolve, reject) => {
+    img.onload = () => resolve();
+    img.onerror = () => reject(new Error(`Failed to load image "${name}"`));
+  });
+  return {
+    kind: 'image',
+    name,
+    duration: 1,
+    naturalWidth: img.naturalWidth || 320,
+    naturalHeight: img.naturalHeight || 200,
+    byteSize,
+    url,
+  };
+}
+
+/**
+ * Extracts a single static image into aspect-matched working-resolution ImageData (zero black bars).
  */
 export async function extractImageFrames(
   url: string,
@@ -148,12 +351,7 @@ export async function extractImageFrames(
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) throw new Error('Canvas 2D context unavailable');
 
-  const scale = Math.min(width / img.naturalWidth, height / img.naturalHeight);
-  const drawW = img.naturalWidth * scale;
-  const drawH = img.naturalHeight * scale;
-  ctx.fillStyle = '#000000';
-  ctx.fillRect(0, 0, width, height);
-  ctx.drawImage(img, (width - drawW) * 0.5, (height - drawH) * 0.5, drawW, drawH);
+  ctx.drawImage(img, 0, 0, width, height);
 
   return [{ index: 0, time: 0, imageData: ctx.getImageData(0, 0, width, height) }];
 }
@@ -183,22 +381,19 @@ export function generateSyntheticDancerFrames(opts: {
 
   for (let i = 0; i < frameCount; i++) {
     const t = i / opts.fps;
-    const phase = (i / frameCount) * Math.PI * 2; // Perfect seamless loop!
+    const phase = (i / frameCount) * Math.PI * 2;
 
-    // Subtle dramatic stage gradient backdrop (great for testing both Luma and Multi-Band Cel)
     const bgGrad = ctx.createRadialGradient(cx, cy - 10 * s, 10 * s, cx, cy, 130 * s);
     bgGrad.addColorStop(0, '#1d1d24');
     bgGrad.addColorStop(1, '#040407');
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, opts.width, opts.height);
 
-    // Subtle floor reflection oval
     ctx.fillStyle = '#15151e';
     ctx.beginPath();
     ctx.ellipse(cx, cy + 74 * s, 52 * s, 10 * s, 0, 0, Math.PI * 2);
     ctx.fill();
 
-    // Articulated dancer kinematics (inspired by Spaceballs 9 Fingers!)
     const bounce = Math.sin(phase * 2) * 8 * s;
     const sway = Math.sin(phase) * 16 * s;
     const lean = Math.cos(phase) * 0.14;
@@ -235,10 +430,8 @@ export function generateSyntheticDancerFrames(opts: {
       ctx.fill();
     };
 
-    // Two-pass shading: outer bright rim + inner mid-tone (gives rich cel bands AND crisp silhouette!)
     const drawPose = (offsetX: number, color: string, scaleW: number) => {
       const ox = offsetX * s;
-      // Legs
       const lKneeX = hipX - 16 * s + Math.sin(phase) * 14 * s + ox;
       const lKneeY = hipY + 30 * s + Math.cos(phase * 2) * 6 * s;
       const lFootX = lKneeX - 10 * s - Math.cos(phase) * 12 * s;
@@ -255,7 +448,6 @@ export function generateSyntheticDancerFrames(opts: {
       drawLimb(hipX + 9 * s + ox, hipY, rKneeX, rKneeY, 9 * s * scaleW, 6.5 * s * scaleW, color);
       drawLimb(rKneeX, rKneeY, rFootX, rFootY, 6.5 * s * scaleW, 5 * s * scaleW, color);
 
-      // Torso (trapezoid silhouette + flowing jacket flare)
       ctx.fillStyle = color;
       ctx.beginPath();
       ctx.moveTo(shoulderX - 18 * s * scaleW + ox, shoulderY);
@@ -265,7 +457,6 @@ export function generateSyntheticDancerFrames(opts: {
       ctx.closePath();
       ctx.fill();
 
-      // Arms (expressive wave with hole between arm & torso!)
       const lElbowX = shoulderX - 32 * s - Math.cos(phase) * 10 * s + ox;
       const lElbowY = shoulderY + 12 * s + Math.sin(phase * 2) * 14 * s;
       const lHandX = lElbowX - 14 * s + Math.sin(phase) * 20 * s;
@@ -282,18 +473,15 @@ export function generateSyntheticDancerFrames(opts: {
       drawLimb(shoulderX + 15 * s + ox, shoulderY + 3 * s, rElbowX, rElbowY, 6.5 * s * scaleW, 5 * s * scaleW, color);
       drawLimb(rElbowX, rElbowY, rHandX, rHandY, 5 * s * scaleW, 4.2 * s * scaleW, color);
 
-      // Head + flowing hair swoosh
       ctx.beginPath();
       ctx.arc(headX + ox, headY, 13 * s * scaleW, 0, Math.PI * 2);
       ctx.fill();
 
-      // Ponytail / hair motion trail
       const hairX = headX - 18 * s - Math.cos(phase) * 10 * s + ox;
       const hairY = headY + 4 * s + Math.sin(phase * 2) * 8 * s;
       drawLimb(headX - 6 * s + ox, headY - 4 * s, hairX, hairY, 7 * s * scaleW, 3 * s * scaleW, color);
     };
 
-    // Three-tone figure (bright rim, core body, inner shadow) for great multi-band & silhouette results
     drawPose(0, '#f8f8fc', 1.0);
     drawPose(-2.5, '#b6bac8', 0.82);
     drawPose(-4.5, '#6e7386', 0.56);
