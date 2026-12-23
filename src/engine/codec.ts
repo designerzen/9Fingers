@@ -1,431 +1,313 @@
-import type { CompressionStats, Contour, Point, VectorFrame, VectorMovie } from './types';
+import type { CompressionStats, Contour, VectorFrame, VectorMovie } from './types';
+import { hexToRgb } from './color';
+import { decodeLegacy } from './codecLegacy';
+import { toPlayMovie } from './continuity';
+import { player, type PlayShape } from './player';
 import { buildContour } from './vectorizer';
 
-const MAGIC_RAW = [0x39, 0x46, 0x56, 0x31]; // "9FV1"
-const MAGIC_GZ = [0x39, 0x46, 0x47, 0x5a]; // "9FGZ"
+const MAGIC = '9FV3';
+const LEGACY_GZIP = '9FGZ';
 
-class ByteWriter {
-  private buf: Uint8Array;
-  private len = 0;
+/** Adaptive binary range coder. Contexts and learning rates must match `decode` in player.ts. */
+class RangeEncoder {
+  private readonly out: number[] = [];
+  private low = 0;
+  private range = 0xffffffff;
+  private held = 0;
+  private pending = 1;
+  private readonly fast = new Uint16Array(4096).fill(32768);
+  private readonly slow = new Uint16Array(4096).fill(32768);
 
-  constructor(initialCap = 4096) {
-    this.buf = new Uint8Array(initialCap);
-  }
-
-  private ensure(extra: number) {
-    if (this.len + extra <= this.buf.length) return;
-    let cap = this.buf.length * 2;
-    while (cap < this.len + extra) cap *= 2;
-    const next = new Uint8Array(cap);
-    next.set(this.buf.subarray(0, this.len));
-    this.buf = next;
-  }
-
-  u8(v: number) {
-    this.ensure(1);
-    this.buf[this.len++] = v & 0xff;
-  }
-
-  u16(v: number) {
-    this.ensure(2);
-    this.buf[this.len++] = v & 0xff;
-    this.buf[this.len++] = (v >>> 8) & 0xff;
-  }
-
-  uvarint(v: number) {
-    let n = Math.max(0, Math.round(v)) >>> 0;
-    this.ensure(5);
-    while (n >= 0x80) {
-      this.buf[this.len++] = (n & 0x7f) | 0x80;
-      n >>>= 7;
+  bit(c: number, b: number | boolean) {
+    const { fast, slow } = this;
+    const split = (this.range >>> 12) * Math.max(1, (fast[c] + slow[c]) >>> 5);
+    if (b) {
+      this.low += split;
+      this.range -= split;
+      fast[c] -= fast[c] >> 4;
+      slow[c] -= slow[c] >> 7;
+    } else {
+      this.range = split;
+      fast[c] += (65535 - fast[c]) >> 4;
+      slow[c] += (65535 - slow[c]) >> 7;
     }
-    this.buf[this.len++] = n & 0x7f;
-  }
-
-  /** ZigZag-encoded signed varint: 0->0, -1->1, 1->2, -2->3, 2->4 ... */
-  svarint(v: number) {
-    const i = Math.round(v) | 0;
-    const zz = ((i << 1) ^ (i >> 31)) >>> 0;
-    this.uvarint(zz);
-  }
-
-  toUint8Array(): Uint8Array {
-    return this.buf.slice(0, this.len);
-  }
-}
-
-class ByteReader {
-  private pos = 0;
-  constructor(private readonly buf: Uint8Array) {}
-
-  u8(): number {
-    if (this.pos >= this.buf.length) throw new Error('Unexpected EOF reading .9f stream');
-    return this.buf[this.pos++];
-  }
-
-  u16(): number {
-    const lo = this.u8();
-    const hi = this.u8();
-    return lo | (hi << 8);
-  }
-
-  uvarint(): number {
-    let shift = 0;
-    let res = 0;
-    while (true) {
-      const b = this.u8();
-      res |= (b & 0x7f) << shift;
-      if ((b & 0x80) === 0) return res >>> 0;
-      shift += 7;
-      if (shift > 35) throw new Error('Malformed varint in .9f stream');
+    while (this.range < 0x1000000) {
+      this.shift();
+      this.range = (this.range << 8) >>> 0;
     }
   }
 
-  svarint(): number {
-    const zz = this.uvarint();
-    return (zz >>> 1) ^ -(zz & 1);
+  private shift() {
+    // A run of 0xff bytes has to wait until we know whether a carry ripples through it.
+    if (this.low < 0xff000000 || this.low > 0xffffffff) {
+      const carry = this.low > 0xffffffff ? 1 : 0;
+      for (; this.pending > 0; this.pending--) {
+        this.out.push((this.held + carry) & 255);
+        this.held = 255;
+      }
+      this.held = Math.floor(this.low / 0x1000000) & 255;
+    }
+    this.pending++;
+    this.low = (this.low % 0x1000000) * 256;
   }
-}
 
-function hexToRgb(hex: string): [number, number, number] {
-  const clean = hex.replace('#', '');
-  const full = clean.length === 3 ? clean[0] + clean[0] + clean[1] + clean[1] + clean[2] + clean[2] : clean;
-  const num = parseInt(full, 16) || 0;
-  return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
-}
+  uint(c: number, v: number) {
+    const n = 31 - Math.clz32(v + 1);
+    for (let i = 0; i < n; i++) this.bit(c + i, 1);
+    this.bit(c + n, 0);
+    for (let i = n - 1; i >= 0; i--) this.bit(c + 20 + (n - i < 3 ? 2 * n + (n - i) : 0), ((v + 1) >> i) & 1);
+  }
 
-function rgbToHex(r: number, g: number, b: number): string {
-  return '#' + [r, g, b].map((v) => v.toString(16).padStart(2, '0')).join('');
+  int(c: number, v: number) {
+    this.bit(c, v !== 0);
+    if (!v) return;
+    this.bit(c + 1, v < 0);
+    this.uint(c + 2, Math.abs(v) - 1);
+  }
+
+  tree(c: number, bits: number, v: number) {
+    let node = 1;
+    for (let i = bits - 1; i >= 0; i--) {
+      const b = (v >> i) & 1;
+      this.bit(c + node, b);
+      node = node * 2 + b;
+    }
+  }
+
+  finish() {
+    for (let i = 0; i < 5; i++) this.shift();
+    let end = this.out.length;
+    // The decoder reads zeros past the end, but only a few before it reports a truncated file.
+    while (end && this.out.length - end < 8 && !this.out[end - 1]) end--;
+    return Uint8Array.from(this.out.slice(0, end));
+  }
 }
 
 /**
- * Encodes a VectorMovie into the compact raw binary `9FV1` format
- * using spatial perimeter deltas (I-frames) and temporal track deltas (P-frames).
+ * Encodes a movie as `9FV3`. Shapes carried over from the previous frame store
+ * only which vertices moved, vanished or appeared, and a vertex that moves with
+ * its neighbour costs a fraction of a bit.
  */
-export function encode9FRaw(movie: VectorMovie): Uint8Array {
-  const w = new ByteWriter();
-  // V2 adds six-bit colours and a zero-length escape for reference tracks.
-  const v2 = movie.version >= 2 || movie.palette.length > 16;
-  for (const m of MAGIC_RAW.slice(0, 3)) w.u8(m);
-  w.u8(v2 ? 0x32 : 0x31);
-
-  w.u16(movie.width);
-  w.u16(movie.height);
-  w.u16(Math.round(movie.fps * 100));
-  w.u8(movie.quantScale || 1);
-
-  if (movie.palette.length > 64) throw new Error('Maximum palette size is 64');
-  const pal = movie.palette;
-  w.u8(pal.length);
-  for (const hex of pal) {
-    const [r, g, b] = hexToRgb(hex);
-    w.u8(r);
-    w.u8(g);
-    w.u8(b);
-  }
-
-  w.uvarint(movie.frames.length);
-
-  let prevTrackMap = new Map<number, Point[]>();
-
-  for (let fi = 0; fi < movie.frames.length; fi++) {
-    const frame = movie.frames[fi];
-    const isKey = fi === 0 || frame.isKeyframe;
-    w.u8(isKey ? 1 : 0);
-    w.uvarint(frame.contours.length);
-
-    const currTrackMap = new Map<number, Point[]>();
-
-    for (const c of frame.contours) {
-      if (v2 && !c.points.length) throw Error('Empty contour cannot be encoded');
-      const prevPts = !isKey ? prevTrackMap.get(c.trackId) : undefined;
-      const sameCount = prevPts && prevPts.length === c.points.length;
-      const unchanged =
-        v2 && sameCount && c.points.every((p, i) => p.x === prevPts[i].x && p.y === prevPts[i].y);
-      const resize =
-        v2 &&
-        prevPts?.length &&
-        !sameCount &&
-        c.points.length >= 3 &&
-        Math.abs(prevPts.length - c.points.length) <= prevPts.length * 0.25 &&
-        c.points.every((p, i) => {
-          const q = prevPts[Math.floor((i * prevPts.length) / c.points.length)];
-          return Math.abs(q.x - p.x) < 32 && Math.abs(q.y - p.y) < 32;
-        });
-      const canTemporalDelta = sameCount && !unchanged;
-
-      const meta =
-        (c.colorIndex & 0x0f) |
-        ((c.colorIndex & 48) << 2) |
-        (c.isHole ? 0x10 : 0) |
-        (canTemporalDelta ? 0x20 : 0);
-      w.u8(meta);
-      w.uvarint(c.trackId);
-
-      const pts = c.points;
-      if (prevPts && (unchanged || resize)) {
-        w.uvarint(0);
-        w.uvarint(unchanged ? 0 : pts.length);
-        if (!unchanged)
-          for (let i = 0; i < pts.length; i++) {
-            const q = prevPts[Math.floor((i * prevPts.length) / pts.length)];
-            w.svarint(Math.round(pts[i].x) - Math.round(q.x));
-            w.svarint(Math.round(pts[i].y) - Math.round(q.y));
-          }
-      } else if (canTemporalDelta && prevPts) {
-        for (let i = 0; i < pts.length; i++) {
-          w.svarint(Math.round(pts[i].x) - Math.round(prevPts[i].x));
-          w.svarint(Math.round(pts[i].y) - Math.round(prevPts[i].y));
-        }
-      } else {
-        w.uvarint(pts.length);
-        if (pts.length > 0) {
-          let px = Math.round(pts[0].x);
-          let py = Math.round(pts[0].y);
-          w.uvarint(Math.max(0, px));
-          w.uvarint(Math.max(0, py));
-          for (let i = 1; i < pts.length; i++) {
-            const cx = Math.round(pts[i].x);
-            const cy = Math.round(pts[i].y);
-            w.svarint(cx - px);
-            w.svarint(cy - py);
-            px = cx;
-            py = cy;
-          }
-        }
+export function encode9F(movie: VectorMovie): Uint8Array {
+  const { width, height, fps, grid, frames } = toPlayMovie(movie);
+  const rc = new RangeEncoder();
+  const size = (v: number) => (v ? (Math.abs(v) < 4 * grid ? 1 : 2) : 0);
+  const q = (shape: PlayShape, i: number) => Math.round(shape.points[i] * grid);
+  let driftX = 0,
+    driftY = 0;
+  const drift = ([x, y]: number[] = [0, 0]) => {
+    const changed = x !== driftX || y !== driftY;
+    rc.bit(28, changed);
+    if (!changed) return;
+    rc.int(3500, x - driftX);
+    rc.int(3560, y - driftY);
+    driftX = x;
+    driftY = y;
+  };
+  let before: PlayShape[] = [],
+    palette: string[] = [];
+  for (const { cut, palette: colors, shapes } of frames) {
+    rc.bit(0, cut);
+    if (cut) {
+      before = [];
+      const fresh = colors.join() !== palette.join();
+      rc.bit(1, fresh);
+      if (fresh) {
+        if (!colors.length || colors.length > 64) throw Error('A palette needs 1 to 64 colours');
+        rc.tree(1100, 6, colors.length - 1);
+        for (const hex of colors) hexToRgb(hex).forEach((v, i) => rc.tree(1200 + 256 * i, 8, v));
+        palette = colors;
       }
-
-      currTrackMap.set(c.trackId, pts);
     }
-
-    prevTrackMap = currTrackMap;
+    const heirs = new Map(shapes.filter((s) => s.parent).map((s) => [s.parent!, s]));
+    const coded: PlayShape[] = [];
+    let last = 0;
+    for (const old of before) {
+      const shape = heirs.get(old);
+      const state = !shape ? 2 : shape.points === old.points ? 0 : 1;
+      rc.bit(2 + last, state > 0);
+      if (state) rc.bit(5, state === 2);
+      last = state;
+      if (!shape) {
+        drift(old.exit);
+        continue;
+      }
+      coded.push(shape);
+      if (!state) continue;
+      const from = shape.from!,
+        kept = new Map(from.map((v, i) => [v, i]));
+      let dx = 0,
+        dy = 0,
+        moved = 0,
+        dropped = 0;
+      for (let i = 0; i < old.points.length / 2; i++) {
+        const k = kept.get(i);
+        rc.bit(8 + dropped, k === undefined);
+        dropped = Number(k === undefined);
+        if (k === undefined) continue;
+        let x = q(shape, 2 * k),
+          y = q(shape, 2 * k + 1);
+        const mx = x - q(old, 2 * i),
+          my = y - q(old, 2 * i + 1);
+        const still = !dx && !dy;
+        const differs = mx !== dx || my !== dy;
+        rc.bit(10 + moved * 2 + (still ? 1 : 0), differs);
+        if (differs) {
+          const explicit = mx !== 0 || my !== 0;
+          if (!still) rc.bit(20 + moved, explicit);
+          if (explicit) {
+            const c = 100 + 60 * size(Math.abs(dx) + Math.abs(dy));
+            rc.int(c, mx - dx);
+            rc.int(c + 300 + 60 * size(mx - dx), my - dy);
+          }
+          dx = mx;
+          dy = my;
+        }
+        moved = Number(differs);
+        let run = 0;
+        for (let j = k + 1; j < from.length && from[j] < 0; j++, run++) {
+          rc.bit(24 + Math.min(run, 3), 1);
+          const ax = q(shape, 2 * j) - x,
+            ay = q(shape, 2 * j + 1) - y;
+          rc.int(800, ax);
+          rc.int(860 + 60 * size(ax), ay);
+          x += ax;
+          y += ay;
+        }
+        rc.bit(24 + Math.min(run, 3), 0);
+      }
+    }
+    const joined = before.length > 0;
+    const known = new Set(coded);
+    const born = shapes.filter((s) => !known.has(s));
+    rc.uint(30, born.length);
+    let color = 1;
+    for (const shape of born) {
+      const n = shape.points.length / 2;
+      if (n < 3) throw Error('A shape needs at least three vertices');
+      rc.bit(29, shape.color !== color);
+      if (shape.color !== color) rc.tree(2068, 6, shape.color);
+      color = shape.color;
+      if (joined) drift(shape.enter);
+      rc.uint(2200, n - 3);
+      rc.int(2250, q(shape, 0));
+      rc.int(2250, q(shape, 1));
+      let dx = 0,
+        dy = 0;
+      const s = (v: number) => (v ? (v > 0 ? 1 : 2) : 0);
+      for (let i = 1; i < n; i++) {
+        const c = 2300 + 60 * (s(dx) + 3 * s(dy));
+        dx = q(shape, 2 * i) - q(shape, 2 * i - 2);
+        dy = q(shape, 2 * i + 1) - q(shape, 2 * i - 1);
+        rc.int(c, dx);
+        rc.int(c + 540, dy);
+      }
+    }
+    // Continue in the order the decoder will hold them.
+    before = [...coded, ...born].sort((a, b) => a.color - b.color);
   }
-
-  return w.toUint8Array();
+  const body = rc.finish();
+  const out = new Uint8Array(14 + body.length);
+  const view = new DataView(out.buffer);
+  out.set([...MAGIC].map((c) => c.charCodeAt(0)));
+  view.setUint16(4, width, true);
+  view.setUint16(6, height, true);
+  view.setUint16(8, Math.round(fps * 100), true);
+  out[10] = grid;
+  view.setUint16(11, frames.length & 65535, true);
+  out[13] = frames.length >>> 16;
+  out.set(body, 14);
+  return out;
 }
 
-/**
- * Decodes an uncompressed `9FV1` binary payload back into a VectorMovie.
- */
-export function decode9FRaw(bytes: Uint8Array): VectorMovie {
-  if (
-    bytes.length < 12 ||
-    bytes[0] !== MAGIC_RAW[0] ||
-    bytes[1] !== MAGIC_RAW[1] ||
-    bytes[2] !== MAGIC_RAW[2] ||
-    (bytes[3] !== MAGIC_RAW[3] && bytes[3] !== 0x32)
-  ) {
-    throw new Error('Invalid .9f file: missing 9FV1 or 9FV2 header');
+/** Gives a movie from an earlier format the vertex links that everything else relies on. */
+const upgrade = (movie: VectorMovie) => decode9F(encode9F(movie));
+
+/** Decodes any `.9f` file, including those from earlier releases. */
+export async function decode9F(bytes: Uint8Array): Promise<VectorMovie> {
+  const magic = String.fromCharCode(...bytes.subarray(0, 4));
+  if (magic === LEGACY_GZIP) {
+    const stream = new Blob([new Uint8Array(bytes.subarray(4))])
+      .stream()
+      .pipeThrough(new DecompressionStream('gzip'));
+    return upgrade(decodeLegacy(new Uint8Array(await new Response(stream).arrayBuffer())));
   }
-
-  const version = bytes[3] === 0x32 ? 2 : 1;
-  const r = new ByteReader(bytes.subarray(4));
-  const width = r.u16();
-  const height = r.u16();
-  const fps = r.u16() / 100;
-  const quantScale = r.u8() || 1;
-  const palLen = r.u8();
-  if (!palLen || palLen > 64) throw Error('Invalid palette length');
-
-  const palette: string[] = [];
-  for (let i = 0; i < palLen; i++) {
-    palette.push(rgbToHex(r.u8(), r.u8(), r.u8()));
-  }
-
-  const frameCount = r.uvarint();
-  const frames: VectorFrame[] = [];
-  let prevTrackMap = new Map<number, Point[]>();
-
-  for (let fi = 0; fi < frameCount; fi++) {
-    const flags = r.u8();
-    const isKeyframe = (flags & 1) !== 0;
-    const contourCount = r.uvarint();
-    const contours: Contour[] = [];
-    const currTrackMap = new Map<number, Point[]>();
-
-    for (let ci = 0; ci < contourCount; ci++) {
-      const meta = r.u8();
-      const colorIndex = (meta & 0x0f) | ((meta >> 2) & 48);
-      const isHole = (meta & 0x10) !== 0;
-      const isTemporalDelta = (meta & 0x20) !== 0;
-      const trackId = r.uvarint();
-
-      let pts: Point[];
-      if (isTemporalDelta) {
-        const prevPts = prevTrackMap.get(trackId);
-        if (!prevPts) throw new Error(`Missing temporal reference track ${trackId} at frame ${fi}`);
-        pts = new Array(prevPts.length);
-        for (let i = 0; i < prevPts.length; i++) {
-          const dx = r.svarint();
-          const dy = r.svarint();
-          pts[i] = { x: prevPts[i].x + dx, y: prevPts[i].y + dy };
-        }
-      } else {
-        const n = r.uvarint();
-        if (version === 2 && n === 0) {
-          const ref = prevTrackMap.get(trackId);
-          if (!ref?.length || isKeyframe) throw Error('Missing reference geometry');
-          const count = r.uvarint();
-          pts = count ? [] : ref.map((p) => ({ ...p }));
-          for (let i = 0; i < count; i++) {
-            const q = ref[Math.floor((i * ref.length) / count)];
-            pts.push({ x: q.x + r.svarint(), y: q.y + r.svarint() });
-          }
-        } else {
-          pts = new Array(n);
-        }
-        if (n > 0) {
-          let x = r.uvarint();
-          let y = r.uvarint();
-          pts[0] = { x, y };
-          for (let i = 1; i < n; i++) {
-            x += r.svarint();
-            y += r.svarint();
-            pts[i] = { x, y };
-          }
-        }
-      }
-
-      const contour = buildContour(pts, colorIndex);
-      contour.trackId = trackId;
-      contour.isHole = isHole;
-      contours.push(contour);
-      currTrackMap.set(trackId, pts);
-    }
-
-    prevTrackMap = currTrackMap;
-    frames.push({
-      index: fi,
-      time: fps > 0 ? fi / fps : 0,
-      isKeyframe,
-      contours,
-    });
-  }
-
+  if (magic !== MAGIC) return upgrade(decodeLegacy(bytes));
+  const { width, height, fps, grid, frames } = player.decode(bytes);
+  if (!width || !height || !fps || !frames.length) throw Error('This .9f file is damaged');
+  let nextId = 1;
+  const ids = new Map<PlayShape, number>();
   return {
-    version,
+    version: 3,
     width,
     height,
     fps,
-    palette,
-    quantScale,
-    frames,
+    quantScale: grid,
+    palette: frames[0].palette,
+    frames: frames.map(({ cut, palette, shapes }, index): VectorFrame => ({
+      index,
+      time: index / fps,
+      isKeyframe: cut,
+      palette,
+      contours: shapes.map((shape): Contour => {
+        const id = (shape.parent && ids.get(shape.parent)) ?? nextId++;
+        ids.set(shape, id);
+        const points = [];
+        for (let i = 0; i < shape.points.length; i += 2)
+          points.push({ x: shape.points[i], y: shape.points[i + 1] });
+        const links: Partial<Contour> = {};
+        if (shape.from) links.from = shape.from;
+        if (shape.enter) links.enter = { x: shape.enter[0], y: shape.enter[1] };
+        if (shape.exit) links.exit = { x: shape.exit[0], y: shape.exit[1] };
+        return { ...buildContour(points, shape.color), trackId: id, ...links };
+      }),
+    })),
   };
 }
 
-/**
- * Encodes a VectorMovie into a gzip-compressed `.9f` file (`9FGZ` magic + gzip stream).
- */
-export async function encode9FCompressed(movie: VectorMovie): Promise<Uint8Array> {
-  const raw = encode9FRaw(movie);
-  if (typeof CompressionStream === 'undefined') {
-    return raw;
-  }
-  const gz = await gzipCompress(raw);
-  const out = new Uint8Array(4 + gz.length);
-  out.set(MAGIC_GZ, 0);
-  out.set(gz, 4);
-  return out;
-}
+const FLOPPY_BYTES = 880 * 1024;
 
-/**
- * Decodes either a compressed (`9FGZ`) or uncompressed (`9FV1`) `.9f` file.
- */
-export async function decode9F(bytes: Uint8Array): Promise<VectorMovie> {
-  if (
-    bytes.length >= 4 &&
-    bytes[0] === MAGIC_GZ[0] &&
-    bytes[1] === MAGIC_GZ[1] &&
-    bytes[2] === MAGIC_GZ[2] &&
-    bytes[3] === MAGIC_GZ[3]
-  ) {
-    const raw = await gzipDecompress(bytes.subarray(4));
-    return decode9FRaw(raw);
-  }
-  return decode9FRaw(bytes);
-}
-
-async function gzipCompress(data: Uint8Array): Promise<Uint8Array> {
-  const cs = new CompressionStream('gzip');
-  const writer = cs.writable.getWriter();
-  writer.write(new Uint8Array(data));
-  writer.close();
-  return readAllStream(cs.readable);
-}
-
-async function gzipDecompress(data: Uint8Array): Promise<Uint8Array> {
-  const ds = new DecompressionStream('gzip');
-  const writer = ds.writable.getWriter();
-  writer.write(new Uint8Array(data));
-  writer.close();
-  return readAllStream(ds.readable);
-}
-
-async function readAllStream(stream: ReadableStream<Uint8Array>): Promise<Uint8Array> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.length;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.length;
-  }
-  return out;
-}
-
-/**
- * Computes comprehensive compression stats comparing our `.9f` format against
- * the legacy approach of storing independent frame-by-frame SVGs.
- */
-export async function computeCompressionStats(movie: VectorMovie): Promise<{
+/** Encodes a movie and compares it with storing one SVG file per frame. */
+export function computeCompressionStats(movie: VectorMovie): {
   stats: CompressionStats;
-  rawBinary: Uint8Array;
   compressedBinary: Uint8Array;
-}> {
-  const rawBinary = encode9FRaw(movie);
-  const compressedBinary = await encode9FCompressed(movie);
-
-  let totalContours = 0;
-  let totalVertices = 0;
-  let rawSvgBytes = 0;
-
-  for (const frame of movie.frames) {
-    // Realistic estimate of standalone per-frame SVG XML size (headers + paths + coordinates)
-    let frameBytes = 140; // <svg ...><rect .../></svg>
+} {
+  const compressedBinary = encode9F(movie);
+  let totalContours = 0,
+    totalVertices = 0,
+    rawSvgBytes = 0,
+    carried = 0,
+    carriable = 0;
+  for (const [i, frame] of movie.frames.entries()) {
+    rawSvgBytes += 140;
     for (const c of frame.contours) {
       totalContours++;
       totalVertices += c.points.length;
-      // Each vertex in standard SVG path XML: "L123.4 56.7 " (~11 bytes) + <path ...> wrapper (~45 bytes)
-      frameBytes += 48 + c.points.length * 10;
+      // Roughly "L123.4 56.7" per vertex plus the <path> wrapper.
+      rawSvgBytes += 48 + c.points.length * 10;
+      if (i && !frame.isKeyframe) {
+        carriable++;
+        if (c.from) carried++;
+      }
     }
-    rawSvgBytes += frameBytes;
   }
-
-  const duration = Math.max(0.05, movie.frames.length / Math.max(1, movie.fps));
+  const frameCount = movie.frames.length;
+  const duration = Math.max(0.05, frameCount / Math.max(1, movie.fps));
   const bytesPerSecond = compressedBinary.length / duration;
-  const AMIGA_FLOPPY_BYTES = 880 * 1024; // 880 KB Amiga DD floppy disk!
-
   return {
-    rawBinary,
     compressedBinary,
     stats: {
-      frameCount: movie.frames.length,
+      frameCount,
+      sceneCount: movie.frames.filter((f, i) => !i || f.isKeyframe).length,
       totalContours,
       totalVertices,
-      avgVerticesPerFrame: movie.frames.length > 0 ? totalVertices / movie.frames.length : 0,
+      avgVerticesPerFrame: totalVertices / Math.max(1, frameCount),
+      carriedShare: carriable ? carried / carriable : null,
       rawSvgBytes,
-      binaryUncompressedBytes: rawBinary.length,
       binaryCompressedBytes: compressedBinary.length,
       bytesPerSecond,
-      ratioVsRawSvg: compressedBinary.length > 0 ? rawSvgBytes / compressedBinary.length : 1,
-      amigaFloppySeconds: bytesPerSecond > 0 ? AMIGA_FLOPPY_BYTES / bytesPerSecond : 0,
+      ratioVsRawSvg: rawSvgBytes / compressedBinary.length,
+      amigaFloppySeconds: FLOPPY_BYTES / bytesPerSecond,
     },
   };
 }

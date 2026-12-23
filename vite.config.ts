@@ -70,6 +70,10 @@ export default defineConfig({
   optimizeDeps: {
     exclude: ['@huggingface/transformers'],
   },
+  worker: {
+    // Lets the worker load the AI runtime only when a cutout mode asks for it.
+    format: 'es',
+  },
   server: {
     port: 5173,
     headers: {

@@ -1,5 +1,6 @@
-import type { BackdropMode, Point, VectorMovie } from './types';
-import { evaluateMovieAtFrame, type InterpolatedContour } from './continuity';
+import type { BackdropMode, VectorMovie } from './types';
+import { paletteAt, toPlayMovie } from './continuity';
+import { player, type Coords } from './player';
 
 export interface RenderOptions {
   interpolate: boolean;
@@ -13,162 +14,93 @@ export interface RenderOptions {
   clockSec: number;
 }
 
-/**
- * Renders a VectorMovie at any continuous fractional frame onto a Canvas2D context.
- * Uses `evenodd` fill-rule per color band (matching Amiga Blitter XOR area fill!).
- */
+/** Draws a movie at any fractional frame onto a 2D canvas, scaled to fill it. */
 export function renderVectorFrame(
   ctx: CanvasRenderingContext2D,
   movie: VectorMovie,
-  frameFloat: number,
+  position: number,
   opts: RenderOptions,
 ): { contourCount: number; vertexCount: number } {
-  const cw = ctx.canvas.width;
-  const ch = ctx.canvas.height;
-  const scaleX = cw / movie.width;
-  const scaleY = ch / movie.height;
+  const { width: cw, height: ch } = ctx.canvas;
+  const scale = cw / movie.width;
+  const palette = paletteAt(movie, position);
+  const play = toPlayMovie(movie);
 
-  // 1. Backdrop
-  drawBackdrop(ctx, cw, ch, movie.palette, opts.backdrop, opts.clockSec);
-
+  drawBackdrop(ctx, cw, ch, palette, opts.backdrop, opts.clockSec);
   ctx.save();
-  ctx.scale(scaleX, scaleY);
+  ctx.scale(scale, ch / movie.height);
+  ctx.lineJoin = 'round';
 
-  // 2. Optional Spaceballs-style chromatic echo / motion trails
+  // Spaceballs-style chromatic echoes of the main shape.
   if (opts.motionTrails && movie.frames.length > 2) {
     const ghosts = [
-      { offset: -1.4, alpha: 0.14, color: movie.palette[2] ?? '#ff2d95' },
-      { offset: -0.7, alpha: 0.24, color: movie.palette[3] ?? '#5cf2ff' },
+      { offset: 1.4, alpha: 0.14, color: palette[2] ?? '#ff2d95' },
+      { offset: 0.7, alpha: 0.24, color: palette[3] ?? '#5cf2ff' },
     ];
-    for (const g of ghosts) {
-      const ghostContours = evaluateMovieAtFrame(movie, frameFloat + g.offset, opts.interpolate);
-      ctx.save();
-      ctx.globalAlpha = g.alpha;
-      ctx.fillStyle = g.color;
+    for (const { offset, alpha, color } of ghosts) {
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = color;
       ctx.beginPath();
-      for (const c of ghostContours) {
-        if (c.colorIndex === 1) tracePolygon(ctx, c.points, opts.smoothCurves);
-      }
-      ctx.fill('evenodd');
-      ctx.restore();
+      for (const s of player.shapesAt(play, position - offset, opts.interpolate))
+        if (s.color === 1) trace(ctx, s.points, opts.smoothCurves);
+      ctx.fill();
     }
+    ctx.globalAlpha = 1;
   }
 
-  // 3. Main interpolated contours grouped by color band (painter's order)
-  const active = evaluateMovieAtFrame(movie, frameFloat, opts.interpolate);
-  const maxColor = movie.palette.length - 1;
-  let totalVerts = 0;
-
-  for (let colorIdx = 1; colorIdx <= maxColor; colorIdx++) {
-    const bandContours = active.filter((c) => c.colorIndex === colorIdx);
-    if (bandContours.length === 0) continue;
-
-    // Separate full-opacity contours (drawn together in one evenodd path so holes punch cleanly!)
-    // from fading appearing/disappearing tracks
-    const solidContours: InterpolatedContour[] = [];
-    const fadingContours: InterpolatedContour[] = [];
-    for (const c of bandContours) {
-      totalVerts += c.points.length;
-      if (c.opacity >= 0.99) solidContours.push(c);
-      else fadingContours.push(c);
+  // Shapes arrive in painting order, so each colour is one run and one path.
+  const shapes = player.shapesAt(play, position, opts.interpolate);
+  let vertexCount = 0;
+  for (let i = 0; i < shapes.length;) {
+    const { color } = shapes[i];
+    ctx.beginPath();
+    for (; i < shapes.length && shapes[i].color === color; i++) {
+      trace(ctx, shapes[i].points, opts.smoothCurves);
+      vertexCount += shapes[i].points.length / 2;
     }
-
-    const fillColor = movie.palette[colorIdx] ?? '#ffffff';
-
-    if (solidContours.length > 0) {
-      ctx.beginPath();
-      for (const c of solidContours) {
-        tracePolygon(ctx, c.points, opts.smoothCurves);
-      }
-      if (!opts.wireframe) {
-        ctx.fillStyle = fillColor;
-        ctx.fill('evenodd');
-        // Seal sub-pixel anti-aliasing seams between adjacent disjoint color regions!
-        if (maxColor > 1) {
-          ctx.strokeStyle = fillColor;
-          ctx.lineWidth = Math.max(0.65, 1.0 / Math.min(scaleX, scaleY));
-          ctx.lineJoin = 'round';
-          ctx.stroke();
-        }
-      } else {
-        ctx.strokeStyle = fillColor;
-        ctx.lineWidth = Math.max(0.8, 1.2 / scaleX);
-        ctx.stroke();
-      }
-    }
-
-    for (const c of fadingContours) {
-      ctx.save();
-      ctx.globalAlpha = Math.max(0, Math.min(1, c.opacity));
-      ctx.beginPath();
-      tracePolygon(ctx, c.points, opts.smoothCurves);
-      if (!opts.wireframe) {
-        ctx.fillStyle = fillColor;
-        ctx.fill('evenodd');
-      } else {
-        ctx.strokeStyle = fillColor;
-        ctx.lineWidth = Math.max(0.8, 1.2 / scaleX);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-  }
-
-  // 4. Optional vertex + wireframe inspection overlay
-  if (opts.showVertices) {
-    const r = Math.max(1.2, 2.0 / scaleX);
-    ctx.lineWidth = Math.max(0.5, 0.8 / scaleX);
-    for (const c of active) {
-      ctx.strokeStyle = c.isHole ? 'rgba(255,80,120,0.85)' : 'rgba(92,242,255,0.75)';
-      ctx.beginPath();
-      tracePolygon(ctx, c.points, false);
+    if (opts.wireframe) {
+      ctx.strokeStyle = palette[color] ?? '#ffffff';
+      ctx.lineWidth = 1.2 / scale;
       ctx.stroke();
-
-      ctx.fillStyle = c.isHole ? '#ff4d79' : '#5cf2ff';
-      for (let i = 0; i < c.points.length; i++) {
-        const p = c.points[i];
-        ctx.fillRect(p.x - r * 0.5, p.y - r * 0.5, r, r);
-      }
+    } else {
+      ctx.fillStyle = palette[color] ?? '#ffffff';
+      ctx.fill();
     }
   }
 
+  if (opts.showVertices) {
+    const r = 3 / scale;
+    ctx.lineWidth = 0.8 / scale;
+    ctx.strokeStyle = 'rgba(92,242,255,0.7)';
+    ctx.fillStyle = '#5cf2ff';
+    ctx.beginPath();
+    for (const s of shapes) trace(ctx, s.points, false);
+    ctx.stroke();
+    for (const { points } of shapes)
+      for (let i = 0; i < points.length; i += 2) ctx.fillRect(points[i] - r / 2, points[i + 1] - r / 2, r, r);
+  }
   ctx.restore();
 
-  // 5. Optional subtle Amiga CRT scanlines
   if (opts.crtScanlines) {
     ctx.save();
     ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
-    for (let y = 0; y < ch; y += 3) {
-      ctx.fillRect(0, y, cw, 1);
-    }
+    for (let y = 0; y < ch; y += 3) ctx.fillRect(0, y, cw, 1);
     ctx.restore();
   }
-
-  return { contourCount: active.length, vertexCount: totalVerts };
+  return { contourCount: shapes.length, vertexCount };
 }
 
-function tracePolygon(ctx: CanvasRenderingContext2D, pts: Point[], smooth: boolean) {
-  const n = pts.length;
-  if (n < 3) return;
+function trace(ctx: CanvasRenderingContext2D, points: Coords, smooth: boolean) {
+  if (points.length < 6) return;
   if (!smooth) {
-    ctx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < n; i++) {
-      ctx.lineTo(pts[i].x, pts[i].y);
-    }
-    ctx.closePath();
-    return;
-  }
-
-  // Smooth closed quadratic midpoint spline (stays tight to polygon silhouette, zero overshoot!)
-  const last = pts[n - 1];
-  ctx.moveTo((last.x + pts[0].x) * 0.5, (last.y + pts[0].y) * 0.5);
-  for (let i = 0; i < n; i++) {
-    const curr = pts[i];
-    const next = pts[(i + 1) % n];
-    const midX = (curr.x + next.x) * 0.5;
-    const midY = (curr.y + next.y) * 0.5;
-    ctx.quadraticCurveTo(curr.x, curr.y, midX, midY);
-  }
+    ctx.moveTo(points[0], points[1]);
+    for (let i = 2; i < points.length; i += 2) ctx.lineTo(points[i], points[i + 1]);
+  } else
+    player.curve(points).forEach((c, i) => {
+      if (!i) ctx.moveTo(c[0], c[1]);
+      else if (c.length > 2) ctx.quadraticCurveTo(c[0], c[1], c[2], c[3]);
+      else ctx.lineTo(c[0], c[1]);
+    });
   ctx.closePath();
 }
 
@@ -238,7 +170,7 @@ function drawBackdrop(
     ctx.lineWidth = 1;
     const horizon = h * 0.58;
     for (let i = 0; i < 10; i++) {
-      const p = ((i + (clockSec * 1.6) % 1) / 10);
+      const p = (i + ((clockSec * 1.6) % 1)) / 10;
       const y = horizon + p * p * (h - horizon);
       ctx.beginPath();
       ctx.moveTo(0, y);

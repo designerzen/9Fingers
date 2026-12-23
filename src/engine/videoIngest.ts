@@ -9,7 +9,7 @@ import {
 import type { ExtractedFrame, ProgressCallback } from './types';
 
 export interface MediaSourceInfo {
-  kind: 'video' | 'image' | 'synthetic';
+  kind: 'video' | 'image' | 'synthetic' | '9f';
   name: string;
   duration: number;
   naturalWidth: number;

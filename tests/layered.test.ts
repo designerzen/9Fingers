@@ -1,28 +1,32 @@
 import { expect, it, vi } from 'vitest';
-import { DEFAULT_SETTINGS } from '../src/engine/palettes';
-import { segmentFrames } from '../src/engine/segmentation';
+import { SCENERY_COLORS, segmentFrames } from '../src/engine/segmentation';
+import { clip, settings } from './helpers';
 
 vi.mock('@huggingface/transformers', () => ({
-  RawImage: class {},
-  pipeline: async () => async () => ({
-    width: 16, height: 16, channels: 1,
-    data: Uint8Array.from({ length: 256 }, (_, p) => p % 16 < 8 ? 255 : 0),
-  }),
+  RawImage: class {
+    rgb() {}
+  },
+  AutoProcessor: { from_pretrained: async () => async () => ({ pixel_values: null }) },
+  AutoModel: {
+    from_pretrained: async () => async () => ({
+      output: {
+        dims: [1, 1, 16, 16],
+        to: () => ({ data: Float32Array.from({ length: 256 }, (_, p) => Number(p % 16 < 8)) }),
+      },
+    }),
+  },
 }));
 
 it('keeps the masked subject and scenery in independent palette ranges', async () => {
-  const data = new Uint8ClampedArray(16 * 16 * 4);
-  for (let p = 0; p < 256; p++) {
-    data.set(p % 16 < 8 ? [255, 0, 0, 255] : [0, 0, 255, 255], p * 4);
-  }
-  const imageData = { width: 16, height: 16, data } as ImageData;
-  const { frames, sourcePalette } = await segmentFrames([{ index: 0, time: 0, imageData }], {
-    ...DEFAULT_SETTINGS, width: 16, height: 16, engine: 'layered', segmentation: 'ai-webgpu', preBlur: 0,
-  });
-  expect(sourcePalette).toHaveLength(16);
+  const { frames, scenes, group } = await segmentFrames(
+    clip(16, 16, (x) => (x < 8 ? [255, 0, 0] : [0, 0, 255])),
+    settings(16, 16, { engine: 'layered', segmentation: 'ai-webgpu', preBlur: 0 }),
+  );
   const { labels } = frames[0];
-  expect(labels[2]).toBeGreaterThanOrEqual(6);
-  expect(labels[12]).toBeLessThan(6);
-  expect(sourcePalette[labels[2]]).toBe('#ff0000');
-  expect(sourcePalette[labels[12]]).toBe('#0000ff');
+  const [{ palette }] = scenes;
+  expect(labels[2]).toBeGreaterThanOrEqual(SCENERY_COLORS);
+  expect(labels[12]).toBeLessThan(SCENERY_COLORS);
+  expect(group?.(labels[2])).not.toBe(group?.(labels[12]));
+  expect(palette[labels[2]]).toBe('#ff0000');
+  expect(palette[labels[12]]).toBe('#0000ff');
 });

@@ -1,6 +1,6 @@
 /// <reference types="@webgpu/types" />
 import { buildContour } from './vectorizer';
-import { unpack } from './quality';
+import { hexToRgb } from './color';
 import type { Contour, Point } from './types';
 
 // Each proposal bisects a rectangle along one diagonal. Reduce each half to
@@ -113,7 +113,7 @@ function cpuSums(data: Uint8ClampedArray, width: number, tiles: Uint32Array) {
 
 export async function fitTriangles(image: ImageData, palette: string[], passes: number, penalty: number) {
   const { width, height, data } = image,
-    colors = unpack(palette);
+    colors = palette.map(hexToRgb);
   const tiles: number[] = [],
     children: number[][][] = [];
   function add(x: number, y: number, w: number, h: number, depth: number) {

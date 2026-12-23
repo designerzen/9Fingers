@@ -1,481 +1,442 @@
+/// <reference types="@webgpu/types" />
 import type { ExtractedFrame, PipelineSettings, ProgressCallback } from './types';
+import { detectScenes, learnPalette, paletteLookup, rgbToHex } from './color';
+import { followLabels, motionField, type Flow } from './motion';
+import { NO_PRIOR, connectedComponents, smoothLabels } from './regions';
+import { colorEdges, fieldEdges, type EdgeLocator } from './vectorizer';
 
-/**
- * Each segmented frame is a Uint8Array of length width * height,
- * where 0 = background and 1..maxBand = foreground color/tone region index.
- */
 export interface SegmentedFrame {
   index: number;
   time: number;
   width: number;
   height: number;
-  /** Region index per pixel (0 = background, 1..maxBand = foreground). */
+  /** Palette index per pixel. 0 is the background and is never drawn as a shape. */
   labels: Uint8Array;
-  /** Soft foreground confidence (0..255) used for mask preview. */
+  /** Foreground confidence, used to weigh subject against scenery. */
   alphaMask: Uint8Array;
   maxBand: number;
-  /** True for cumulative luminance bands (labels >= b); false for disjoint color regions (labels === b). */
-  stackedBands: boolean;
-  ancestors?: Uint8Array[];
+  /** Finds where between two pixels an edge falls. */
+  edges: EdgeLocator;
+  /** Motion from this frame back into the previous one. Absent at the start of a scene. */
+  back?: Flow;
+}
+
+export interface Scene {
+  /** Index of the first frame. */
+  start: number;
+  /** Colours learned from the footage. Index 0 is the background. */
+  palette: string[];
 }
 
 export interface SegmentationResult {
   frames: SegmentedFrame[];
-  /**
-   * True source colors learned from the video (index 0 = background, 1..maxBand = regions).
-   * Luminance of each entry is used if the user switches to a stylized Amiga palette!
-   */
-  sourcePalette: string[];
+  scenes: Scene[];
+  /** Whether labels stand for real source colours, so error against the source is meaningful. */
+  trueColor: boolean;
+  /** Splits labels into groups that never merge, such as subject and scenery. */
+  group?: (label: number) => number;
 }
 
-// Lazy singleton for @huggingface/transformers segmentation model
-let cachedAiModelId: string | null = null;
-let cachedAiPipeline: ((input: unknown) => Promise<unknown>) | null = null;
-let cachedAiDevice: 'webgpu' | 'wasm' = 'wasm';
+/** Colours reserved for scenery in the layered engine. The subject gets the rest. */
+export const SCENERY_COLORS = 6;
+const SUBJECT_COLORS = 10;
 
-export function getLoadedAiInfo(): { modelId: string | null; device: 'webgpu' | 'wasm' } {
-  return { modelId: cachedAiModelId, device: cachedAiDevice };
+/** Subject confidence from 0 to 255 for every pixel of a frame. */
+type Cutout = (image: ImageData) => Promise<Uint8Array>;
+const cutouts = new Map<string, Promise<Cutout>>();
+let reportLoading: ProgressCallback | undefined;
+const MATTE_CACHE_BYTES = 128e6;
+
+/** The AI runtime cannot recover from a GPU failure, so the caller has to start over on the CPU. */
+export const GPU_FAILURE = 'GpuFailure';
+export const aiRuntime = { cpuOnly: false };
+
+function gpuFailure(cause: unknown): never {
+  throw Object.assign(new Error(`AI cutout failed on the GPU: ${cause}`), { name: GPU_FAILURE });
 }
 
-async function ensureAiSegmenter(
-  modelId: PipelineSettings['aiModel'],
-  onProgress?: ProgressCallback,
-): Promise<(input: unknown) => Promise<unknown>> {
-  if (cachedAiPipeline && cachedAiModelId === modelId) {
-    return cachedAiPipeline;
-  }
-
-  onProgress?.('Loading WebGPU AI model', 0.05, `Initializing ${modelId}…`);
-
-  const transformers = await import('@huggingface/transformers');
-  const hasWebGPU = typeof navigator !== 'undefined' && 'gpu' in navigator;
-  let device: 'webgpu' | 'wasm' = hasWebGPU ? 'webgpu' : 'wasm';
-
-  if (hasWebGPU) {
-    try {
-      const adapter = await (navigator as unknown as { gpu: { requestAdapter: () => Promise<unknown> } }).gpu.requestAdapter();
-      if (!adapter) device = 'wasm';
-    } catch {
-      device = 'wasm';
+/** Remembers mattes by picture, so changing a setting does not run the model again. */
+function remember(cutout: Cutout): Cutout {
+  const known = new Map<string, Uint8Array>();
+  let bytes = 0;
+  return async (image) => {
+    let hash = 0,
+      check = 0;
+    for (const v of new Uint32Array(image.data.buffer, image.data.byteOffset, image.width * image.height)) {
+      hash = Math.imul(hash ^ v, 0x01000193);
+      check = (Math.imul(check, 31) + v) | 0;
     }
-  }
-
-  const progressCb = (info: { status?: string; progress?: number; file?: string }) => {
-    if (typeof info?.progress === 'number') {
-      onProgress?.(
-        `Downloading ${modelId} (${device.toUpperCase()})`,
-        Math.min(0.99, info.progress / 100),
-        info.file ?? info.status ?? '',
-      );
+    const key = [image.width, image.height, hash, check].join();
+    const hit = known.get(key);
+    if (hit) return hit;
+    const matte = await cutout(image);
+    known.set(key, matte);
+    bytes += matte.length;
+    for (const [old, { length }] of known) {
+      if (bytes <= MATTE_CACHE_BYTES) break;
+      known.delete(old);
+      bytes -= length;
     }
+    return matte;
   };
-
-  let pipe: unknown;
-  try {
-    pipe = await transformers.pipeline('background-removal', modelId, {
-      device,
-      dtype: device === 'webgpu' ? 'fp32' : 'q8',
-      progress_callback: progressCb,
-    });
-  } catch (err) {
-    if (device === 'webgpu') {
-      device = 'wasm';
-      onProgress?.('Falling back to WASM runtime', 0.2, String(err));
-      pipe = await transformers.pipeline('background-removal', modelId, {
-        device: 'wasm',
-        dtype: 'q8',
-        progress_callback: progressCb,
-      });
-    } else {
-      throw err;
-    }
-  }
-
-  cachedAiModelId = modelId;
-  cachedAiDevice = device;
-  cachedAiPipeline = pipe as (input: unknown) => Promise<unknown>;
-  return cachedAiPipeline;
 }
 
-/**
- * Segments a sequence of extracted frames into clean, temporally consistent label maps
- * plus a learned source palette.
- */
+/** Loads a cutout model once. Later calls share it, even while it is still downloading. */
+function loadCutout(id: PipelineSettings['aiModel'], onProgress?: ProgressCallback): Promise<Cutout> {
+  reportLoading = onProgress;
+  let cutout = cutouts.get(id);
+  if (!cutout) {
+    cutouts.set(id, (cutout = createCutout(id)));
+    cutout.catch(() => cutouts.delete(id));
+  }
+  return cutout;
+}
+
+async function createCutout(id: PipelineSettings['aiModel']): Promise<Cutout> {
+  reportLoading?.('Loading AI model', 0.05, id);
+  const { AutoModel, AutoProcessor, RawImage } = await import('@huggingface/transformers');
+  // RMBG declares a model type it does not have, which makes `pipeline()` reject it.
+  const custom = id === 'briaai/RMBG-1.4' && { config: { model_type: 'custom' } as never };
+  const adapter = aiRuntime.cpuOnly
+    ? null
+    : await globalThis.navigator?.gpu?.requestAdapter().catch(() => null);
+  const device = adapter ? 'webgpu' : 'wasm';
+  const recover = (error: unknown) => {
+    if (adapter) gpuFailure(error);
+    throw error;
+  };
+  const processor = await AutoProcessor.from_pretrained(id, custom || {});
+  const model = await AutoModel.from_pretrained(id, {
+    ...custom,
+    device,
+    dtype: !adapter ? 'q8' : adapter.features.has('shader-f16') ? 'fp16' : 'fp32',
+    progress_callback: (info) => {
+      if ('progress' in info && 'file' in info)
+        reportLoading?.(`Downloading AI model (${device.toUpperCase()})`, info.progress / 100, info.file);
+    },
+  }).catch(recover);
+  return remember(async ({ data, width, height }) => {
+    const { pixel_values } = await processor(new RawImage(data, width, height, 4).rgb());
+    const { output } = await model({ input: pixel_values }).catch(recover);
+    const [rows, cols] = output.dims.slice(-2);
+    return resampleMatte(output.to('float32').data, cols, rows, width, height);
+  });
+}
+
+/** Scales a 0..1 matte to the frame, averaging so that its soft edge keeps its position. */
+function resampleMatte(matte: Float32Array, cols: number, rows: number, width: number, height: number) {
+  const out = new Uint8Array(width * height);
+  const nx = Math.ceil(cols / width),
+    ny = Math.ceil(rows / height);
+  const clamp = (v: number, top: number) => Math.max(0, Math.min(top, v));
+  for (let y = 0; y < height; y++)
+    for (let x = 0; x < width; x++) {
+      let sum = 0;
+      for (let j = 0; j < ny; j++)
+        for (let i = 0; i < nx; i++) {
+          const u = clamp(((x + (i + 0.5) / nx) * cols) / width - 0.5, cols - 1),
+            v = clamp(((y + (j + 0.5) / ny) * rows) / height - 0.5, rows - 1);
+          const x0 = Math.floor(u),
+            y0 = Math.floor(v) * cols;
+          const x1 = Math.min(cols - 1, x0 + 1),
+            y1 = Math.min((rows - 1) * cols, y0 + cols);
+          const fx = u - x0,
+            fy = v - Math.floor(v);
+          sum +=
+            (matte[y0 + x0] * (1 - fx) + matte[y0 + x1] * fx) * (1 - fy) +
+            (matte[y1 + x0] * (1 - fx) + matte[y1 + x1] * fx) * fy;
+        }
+      out[y * width + x] = Math.round(255 * clamp(sum / (nx * ny), 1));
+    }
+  return out;
+}
+
+const pause = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+/** Turns frames into label maps that stay stable over time, with a palette per scene. */
 export async function segmentFrames(
   frames: ExtractedFrame[],
   settings: PipelineSettings,
   onProgress?: ProgressCallback,
   signal?: AbortSignal,
 ): Promise<SegmentationResult> {
-  if (frames.length === 0) return { frames: [], sourcePalette: ['#10121a', '#f5efe6'] };
-  const { width, height } = frames[0].imageData;
-  const pixelCount = width * height;
+  if (!frames.length) return { frames: [], scenes: [], trueColor: false };
+  const starts = detectScenes(frames);
+  const ranges = starts.map((start, i) => frames.slice(start, starts[i + 1]));
+  const report = async (stage: string, done: number) => {
+    onProgress?.(stage, done / frames.length, `Frame ${done} / ${frames.length}`);
+    if (done % 3 === 0) await pause();
+    signal?.throwIfAborted();
+  };
+  const result: SegmentationResult = { frames: [], scenes: [], trueColor: false };
 
-  // -------------------------------------------------------------------------
-  // MODE 1: True-Color Bilateral + Global K-Means++ Flat Polygon Rotoscope
-  // -------------------------------------------------------------------------
-  if (settings.segmentation === 'color-cel') {
-    const K = Math.max(2, Math.min(64, settings.bands));
-    const filteredRgbFrames: Uint8Array[] = [];
-    let prevRgb: Float32Array | null = null;
-
-    for (let i = 0; i < frames.length; i++) {
-      if (typeof window!=='undefined' && i%4===0) await new Promise(resolve=>setTimeout(resolve,0));
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const rawRgb = extractRgb(frames[i].imageData.data, pixelCount);
-      const bilateral = settings.preBlur > 0
-        ? bilateralFilterRgb(rawRgb, width, height, settings.preBlur, 34)
-        : rawRgb;
-
-      const stabilized = applyMotionAwareTemporalRgb(bilateral, prevRgb, settings.temporalSmooth, 30);
-      prevRgb = stabilized.asFloat;
-      filteredRgbFrames.push(stabilized.asU8);
-
-      onProgress?.('Smoothing textures (bilateral)', ((i + 1) / frames.length) * 0.45, `Frame ${i + 1} / ${frames.length}`);
-    }
-
-    onProgress?.('Learning global video palette (K-Means++)', 0.5, `Clustering ${K} graphic colors…`);
-    const centroids = fitGlobalKMeansPalette(filteredRgbFrames, K);
-
-    // Assign every pixel across all frames to nearest centroid & count global frequency
-    const clusterCounts = new Float64Array(K);
-    const borderCounts = new Float64Array(K);
-    const rawAssignments: Uint8Array[] = [];
-
-    for (let i = 0; i < filteredRgbFrames.length; i++) {
-      if (typeof window!=='undefined' && i%4===0) await new Promise(resolve=>setTimeout(resolve,0));
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const rgb = filteredRgbFrames[i];
-      const assign = new Uint8Array(pixelCount);
-
-      for (let p = 0; p < pixelCount; p++) {
-        const o = p * 3;
-        const r = rgb[o];
-        const g = rgb[o + 1];
-        const b = rgb[o + 2];
-        const best = nearestCentroid(r, g, b, centroids);
-        assign[p] = best;
-        clusterCounts[best]++;
+  if (settings.segmentation === 'color-cel' || settings.segmentation === 'ai-webgpu') {
+    const ai = settings.segmentation === 'ai-webgpu';
+    const layered = ai && settings.engine === 'layered';
+    const silhouette = ai && !layered && settings.bands <= 1;
+    result.trueColor = !silhouette;
+    if (ai) result.group = layered ? (l) => Number(l >= SCENERY_COLORS) : (l) => Number(l > 0);
+    const cutout = ai ? await loadCutout(settings.aiModel, onProgress) : null;
+    for (const [i, range] of ranges.entries()) {
+      const { width, height } = range[0].imageData;
+      const filtered: Uint8Array[] = [];
+      let steady: Float32Array | null = null;
+      for (const { imageData } of range) {
+        const rgb = extractRgb(imageData.data, width * height);
+        const soft =
+          settings.preBlur > 0 ? bilateralFilterRgb(rgb, width, height, settings.preBlur, 34) : rgb;
+        const stable = applyMotionAwareTemporalRgb(soft, steady, settings.temporalSmooth, 30);
+        steady = stable.asFloat;
+        filtered.push(stable.asU8);
+        await report('Smoothing textures', starts[i] + filtered.length);
       }
-
-      // Track border pixels so the most common border region becomes the seamless background (index 0)
-      for (let x = 0; x < width; x++) {
-        borderCounts[assign[x]]++;
-        borderCounts[assign[(height - 1) * width + x]]++;
+      const mattes: Float32Array[] = [],
+        masks: Uint8Array[] = [];
+      const cutoff = settings.threshold >= 0 ? settings.threshold : 128;
+      if (cutout) {
+        for (const { imageData } of range) {
+          const matte = applyTemporalEma(
+            await cutout(imageData),
+            mattes[mattes.length - 1] ?? null,
+            settings.temporalSmooth,
+          );
+          mattes.push(matte);
+          const mask = Uint8Array.from(matte, (v) => Number(v >= cutoff !== settings.invert));
+          dropSpecks(mask, width, settings.minArea * 2);
+          masks.push(mask);
+          await report('Cutting out the subject', starts[i] + masks.length);
+        }
       }
-      for (let y = 0; y < height; y++) {
-        borderCounts[assign[y * width]]++;
-        borderCounts[assign[y * width + (width - 1)]]++;
-      }
-
-      rawAssignments.push(assign);
-      onProgress?.('Quantizing color planes', 0.5 + ((i + 1) / frames.length) * 0.5, `Frame ${i + 1} / ${frames.length}`);
-    }
-
-    // Choose background cluster (dominant border/scene color) -> index 0
-    // Sort remaining clusters by total pixel area DESCENDING so big mid-ground regions draw first
-    // and small crisp details (eyes, ears, paws, wheels) always layer cleanly ON TOP!
-    let bgCluster = 0;
-    let bestBgScore = -1;
-    for (let c = 0; c < K; c++) {
-      const score = borderCounts[c] * 3 + clusterCounts[c] * 0.15;
-      if (score > bestBgScore) {
-        bestBgScore = score;
-        bgCluster = c;
-      }
-    }
-
-    const fgClusters = Array.from({ length: K }, (_, c) => c)
-      .filter((c) => c !== bgCluster)
-      .sort((a, b) => clusterCounts[b] - clusterCounts[a]);
-
-    const order = [bgCluster, ...fgClusters];
-    const oldToNew = new Uint8Array(K);
-    const sourcePalette: string[] = new Array(K);
-    for (let newIdx = 0; newIdx < K; newIdx++) {
-      const oldIdx = order[newIdx];
-      oldToNew[oldIdx] = newIdx;
-      sourcePalette[newIdx] = rgbToHex(
-        centroids[oldIdx * 3],
-        centroids[oldIdx * 3 + 1],
-        centroids[oldIdx * 3 + 2],
-      );
-    }
-
-    // Paint a similar colour beneath each region. Simplifying a small island
-    // then reveals its closest earlier colour instead of the global background.
-    const ancestors=Array.from({length:K},()=>new Uint8Array(K));
-    for(let i=1;i<K;i++) {
-      const o=3*order[i];
-      let best=Infinity,parent=0;
-      for(let j=0;j<i;j++) {
-        const p=3*order[j];
-        const d=perceptualDistSq(centroids[o],centroids[o+1],centroids[o+2],
-          centroids[p],centroids[p+1],centroids[p+2]);
-        if(d<best){best=d;parent=j;}
-      }
-      ancestors[i].set(ancestors[parent]);
-      ancestors[i][i]=1;
-    }
-    const segFrames: SegmentedFrame[] = rawAssignments.map((assign, i) => {
-      const remapped = new Uint8Array(pixelCount);
-      const alphaMask = new Uint8Array(pixelCount);
-      for (let p = 0; p < pixelCount; p++) {
-        const lbl = oldToNew[assign[p]];
-        remapped[p] = lbl;
-        alphaMask[p] = lbl === 0 ? 0 : 255;
-      }
-      const cleaned = despeckleLabels(remapped, width, height);
-      return {
-        index: frames[i].index,
-        time: frames[i].time,
-        width,
-        height,
-        labels: cleaned,
-        ancestors,
-        alphaMask,
-        maxBand: K - 1,
-        stackedBands: false,
-      };
-    });
-
-    return { frames: segFrames, sourcePalette };
-  }
-
-  // -------------------------------------------------------------------------
-  // MODE 2: WebGPU AI Subject Cutout (RMBG-1.4 / MODNet) — 9 Fingers & AI Cel
-  // -------------------------------------------------------------------------
-  if (settings.segmentation === 'ai-webgpu') {
-    type RawImageCtor = new (data: Uint8ClampedArray, w: number, h: number, channels: 4) => unknown;
-    const aiPipe = await ensureAiSegmenter(settings.aiModel, onProgress);
-    const mod = await import('@huggingface/transformers');
-    const RawImageClass = mod.RawImage as unknown as RawImageCtor;
-
-    const cutoff = settings.threshold >= 0 ? settings.threshold : 128;
-    const layered = settings.engine === 'layered';
-    const fgBands = layered ? 10 : Math.max(1, Math.min(63, settings.bands));
-    const masks: Uint8Array[] = [];
-    const fgRgbs: Uint8Array[] = [];
-    let prevMask: Float32Array | null = null;
-
-    for (let i = 0; i < frames.length; i++) {
-      if (typeof window!=='undefined' && i%4===0) await new Promise(resolve=>setTimeout(resolve,0));
-      if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-      const rgba = frames[i].imageData.data;
-      const rawImg = new RawImageClass(rgba, width, height, 4);
-      const out = await aiPipe(rawImg);
-      const rawAlpha = extractAlphaFromAiOutput(out, width, height);
-
-      const smoothAlpha = applyTemporalEma(rawAlpha, prevMask, settings.temporalSmooth);
-      prevMask = smoothAlpha;
-
-      const binMask = new Uint8Array(pixelCount);
-      for (let p = 0; p < pixelCount; p++) {
-        const a = Math.max(0, Math.min(255, Math.round(smoothAlpha[p])));
-        const isFg = settings.invert ? a < cutoff : a >= cutoff;
-        binMask[p] = isFg ? 255 : 0;
-      }
-      masks.push(binMask);
-
-      if (fgBands > 1) {
-        const rawRgb = extractRgb(rgba, pixelCount);
-        const smoothRgb = settings.preBlur > 0
-          ? bilateralFilterRgb(rawRgb, width, height, settings.preBlur, 34)
-          : rawRgb;
-        fgRgbs.push(smoothRgb);
-      }
-
-      onProgress?.(
-        `AI Subject Cutout (${cachedAiDevice.toUpperCase()})`,
-        (i + 1) / frames.length,
-        `Frame ${i + 1} / ${frames.length}`,
-      );
-    }
-
-    if (fgBands === 1) {
-      const segFrames: SegmentedFrame[] = masks.map((m, i) => {
-        const labels = new Uint8Array(pixelCount);
-        for (let p = 0; p < pixelCount; p++) labels[p] = m[p] > 0 ? 1 : 0;
-        return {
-          index: frames[i].index,
-          time: frames[i].time,
-          width,
-          height,
-          labels: despeckleLabels(labels, width, height),
-          alphaMask: m,
-          maxBand: 1,
-          stackedBands: false,
-        };
+      const scene = await labelScene(range, filtered, settings, {
+        masks: ai ? masks : undefined,
+        mattes,
+        cutoff,
+        scenery: layered ? SCENERY_COLORS : 1,
+        subject: layered ? SUBJECT_COLORS : settings.bands,
+        silhouette,
+        group: result.group,
+        report: (n) => report('Assigning colours', starts[i] + n),
       });
-      return { frames: segFrames, sourcePalette: ['#120824', '#f7e633'] };
+      result.frames.push(...scene.frames);
+      result.scenes.push({ start: starts[i], palette: scene.palette });
     }
+    return result;
+  }
 
-    // Multi-color K-Means++ strictly INSIDE the AI-isolated subject!
-    const centroids = fitGlobalKMeansPalette(fgRgbs, fgBands, masks);
-    const clusterCounts = new Float64Array(fgBands);
-    const rawAssigns: Uint8Array[] = [];
-
-    for (let i = 0; i < fgRgbs.length; i++) {
-      const rgb = fgRgbs[i];
-      const mask = masks[i];
-      const assign = new Uint8Array(pixelCount);
-      for (let p = 0; p < pixelCount; p++) {
-        if (mask[p] === 0) {
-          assign[p] = 0;
-          continue;
-        }
-        const o = p * 3;
-        const best = nearestCentroid(rgb[o], rgb[o + 1], rgb[o + 2], centroids);
-        assign[p] = best + 1;
-        clusterCounts[best]++;
-      }
-      rawAssigns.push(assign);
+  // Silhouettes and brightness tiers work on a single channel.
+  const tiers = settings.segmentation === 'cel-bands' ? Math.max(2, Math.min(6, settings.bands)) : 1;
+  for (const [i, range] of ranges.entries()) {
+    const { width, height } = range[0].imageData;
+    const count = width * height;
+    const backdrop =
+      settings.segmentation === 'diff-key' ? estimateBorderBackground(range[0].imageData) : null;
+    const histogram = new Float64Array(256);
+    const fields: Float32Array[] = [];
+    for (const { imageData } of range) {
+      let gray = computeLuminance(imageData.data, count);
+      if (backdrop)
+        for (let p = 0; p < count; p++)
+          gray[p] = Math.min(
+            255,
+            0.65 * Math.hypot(...backdrop.map((v, c) => imageData.data[4 * p + c] - v)),
+          );
+      if (settings.preBlur > 0) gray = boxBlurGray(gray, width, height, settings.preBlur);
+      const field = applyTemporalEma(gray, fields[fields.length - 1] ?? null, settings.temporalSmooth);
+      fields.push(field);
+      for (const v of field) histogram[Math.round(v)]++;
+      await report('Reading brightness', starts[i] + fields.length);
     }
-
-    const sortedFg = Array.from({ length: fgBands }, (_, c) => c).sort((a, b) => clusterCounts[b] - clusterCounts[a]);
-    const oldToNew = new Uint8Array(fgBands + 1);
-    const sourcePalette: string[] = ['#120824'];
-    for (let k = 0; k < fgBands; k++) {
-      const oldIdx = sortedFg[k];
-      oldToNew[oldIdx + 1] = k + 1;
-      sourcePalette.push(rgbToHex(centroids[oldIdx * 3], centroids[oldIdx * 3 + 1], centroids[oldIdx * 3 + 2]));
+    // One set of thresholds per scene. Per-frame ones make the outline breathe.
+    let levels: number[];
+    if (settings.segmentation === 'cel-bands') {
+      const low = percentile(histogram, 0.03),
+        span = Math.max(16, percentile(histogram, 0.97) - low);
+      levels = Array.from({ length: tiers }, (_, k) => low + (span * (k + 1)) / (tiers + 1));
+    } else {
+      const auto = otsuThreshold(histogram) + 0.5;
+      levels = [settings.threshold >= 0 ? settings.threshold : backdrop ? Math.max(24, auto) : auto];
     }
-
-    const segFrames: SegmentedFrame[] = rawAssigns.map((assign, i) => {
-      const labels = new Uint8Array(pixelCount);
-      for (let p = 0; p < pixelCount; p++) labels[p] = oldToNew[assign[p]];
-      return {
-        index: frames[i].index,
-        time: frames[i].time,
+    if (settings.invert) levels.reverse();
+    for (const [k, field] of fields.entries()) {
+      const labels = new Uint8Array(count);
+      for (let p = 0; p < count; p++)
+        for (const level of levels) labels[p] += Number(field[p] >= level !== settings.invert);
+      dropSpecks(labels, width, settings.minArea);
+      const { index, time } = range[k];
+      result.frames.push({
+        index,
+        time,
         width,
         height,
-        labels: despeckleLabels(labels, width, height),
-        alphaMask: masks[i],
-        maxBand: fgBands,
-        stackedBands: false,
-      };
+        labels,
+        alphaMask: labels.map((l) => Math.round((255 * l) / tiers)),
+        maxBand: tiers,
+        edges: (p, q, a, b) => fieldEdges(field, levels[a - 1])(p, q, a, b),
+      });
+    }
+    const palette = Array.from({ length: tiers + 1 }, (_, k) => {
+      const v = (245 * k) / tiers;
+      return rgbToHex(v, v, v);
     });
-    if (layered) {
-      const background = masks.map(mask => mask.map(v => 255-v));
-      const bg = fitGlobalKMeansPalette(fgRgbs, 6, background);
-      const colors = Array.from({length:6}, (_,k)=>rgbToHex(bg[3*k],bg[3*k+1],bg[3*k+2]));
-      for (const [i,seg] of segFrames.entries()) {
-        const rgb = fgRgbs[i];
-        for (let p=0;p<pixelCount;p++) {
-          seg.labels[p] = seg.labels[p] ? seg.labels[p]+5 :
-            nearestCentroid(rgb[p*3],rgb[p*3+1],rgb[p*3+2],bg);
-        }
-        seg.maxBand=15;
-      }
-      return { frames:segFrames, sourcePalette:[...colors,...sourcePalette.slice(1)] };
-    }
-
-    return { frames: segFrames, sourcePalette };
+    result.scenes.push({ start: starts[i], palette });
   }
-
-  // -------------------------------------------------------------------------
-  // MODE 3 / 4 / 5: Luma Silhouette, Luminance Cel Bands, Background Diff Key
-  // -------------------------------------------------------------------------
-  const bgRef = settings.segmentation === 'diff-key' ? estimateBorderBackground(frames[0].imageData) : null;
-  const results: SegmentedFrame[] = [];
-  let prevFloatMask: Float32Array | null = null;
-  let prevBandFloat: Float32Array | null = null;
-
-  for (let i = 0; i < frames.length; i++) {
-    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
-    const frame = frames[i];
-    const rgba = frame.imageData.data;
-
-    let luma = computeLuminance(rgba, pixelCount);
-    if (settings.preBlur > 0) {
-      luma = boxBlurGray(luma, width, height, settings.preBlur);
-    }
-
-    const labels = new Uint8Array(pixelCount);
-    const alphaMask = new Uint8Array(pixelCount);
-    let maxBand = 1;
-    let stackedBands = false;
-
-    if (settings.segmentation === 'cel-bands') {
-      maxBand = Math.max(2, Math.min(6, settings.bands));
-      stackedBands = true;
-      const smoothLuma = applyTemporalEma(luma, prevBandFloat, settings.temporalSmooth);
-      prevBandFloat = smoothLuma;
-
-      const { low, high } = computePercentiles(smoothLuma, 0.03, 0.97);
-      const span = Math.max(16, high - low);
-
-      for (let p = 0; p < pixelCount; p++) {
-        const raw = (smoothLuma[p] - low) / span;
-        const clamped = Math.max(0, Math.min(0.9999, settings.invert ? 1 - raw : raw));
-        const tier = Math.floor(clamped * (maxBand + 1));
-        labels[p] = tier;
-        alphaMask[p] = tier > 0 ? Math.round((tier / maxBand) * 255) : 0;
-      }
-    } else if (settings.segmentation === 'diff-key' && bgRef) {
-      const diff = new Uint8Array(pixelCount);
-      for (let p = 0; p < pixelCount; p++) {
-        const o = p * 4;
-        const dr = rgba[o] - bgRef[0];
-        const dg = rgba[o + 1] - bgRef[1];
-        const db = rgba[o + 2] - bgRef[2];
-        diff[p] = Math.min(255, Math.round(Math.sqrt(dr * dr + dg * dg + db * db) * 0.65));
-      }
-      const blurred = settings.preBlur > 0 ? boxBlurGray(diff, width, height, settings.preBlur) : diff;
-      const smoothDiff = applyTemporalEma(blurred, prevFloatMask, settings.temporalSmooth);
-      prevFloatMask = smoothDiff;
-
-      const cutoff = settings.threshold >= 0 ? settings.threshold : Math.max(24, otsuThreshold(blurred));
-      for (let p = 0; p < pixelCount; p++) {
-        const v = smoothDiff[p];
-        alphaMask[p] = Math.min(255, Math.round(v));
-        const isFg = settings.invert ? v < cutoff : v >= cutoff;
-        labels[p] = isFg ? 1 : 0;
-      }
-    } else {
-      const smoothLuma = applyTemporalEma(luma, prevFloatMask, settings.temporalSmooth);
-      prevFloatMask = smoothLuma;
-
-      const u8Smooth = new Uint8Array(pixelCount);
-      for (let p = 0; p < pixelCount; p++) u8Smooth[p] = Math.round(smoothLuma[p]);
-
-      const cutoff = settings.threshold >= 0 ? settings.threshold : otsuThreshold(u8Smooth);
-      for (let p = 0; p < pixelCount; p++) {
-        const v = u8Smooth[p];
-        const bright = settings.threshold < 0 ? v > cutoff : v >= cutoff;
-        const isFg = settings.invert ? !bright : bright;
-        labels[p] = isFg ? 1 : 0;
-        alphaMask[p] = isFg ? 255 : 0;
-      }
-    }
-
-    results.push({
-      index: frame.index,
-      time: frame.time,
-      width,
-      height,
-      labels: despeckleLabels(labels, width, height),
-      alphaMask,
-      maxBand,
-      stackedBands,
-    });
-
-    onProgress?.('Segmenting frames', (i + 1) / frames.length, `Frame ${i + 1} / ${frames.length}`);
-  }
-
-  // Generate monotonic grayscale source palette fallback
-  const maxB = results[0]?.maxBand ?? 1;
-  const sourcePalette = Array.from({ length: maxB + 1 }, (_, i) => {
-    const v = Math.round((i / Math.max(1, maxB)) * 245);
-    return rgbToHex(v, v, v);
-  });
-
-  return { frames: results, sourcePalette };
+  return result;
 }
 
-// ============================================================================
-// RGB Edge-Preserving Bilateral Filter + Global K-Means++ Clustering
-// ============================================================================
+interface SceneOptions {
+  masks?: Uint8Array[];
+  mattes: Float32Array[];
+  cutoff: number;
+  scenery: number;
+  subject: number;
+  silhouette: boolean;
+  group?: (label: number) => number;
+  report: (done: number) => Promise<void>;
+}
+
+/** Learns one scene's colours and assigns them, following labels along the motion. */
+async function labelScene(
+  range: ExtractedFrame[],
+  filtered: Uint8Array[],
+  settings: PipelineSettings,
+  options: SceneOptions,
+) {
+  const { width, height } = range[0].imageData;
+  const count = width * height;
+  const { masks, mattes, cutoff, group } = options;
+  let colors: Float32Array;
+  let first = 0; // first label available to the subject
+  if (masks) {
+    const outside = masks.map((m) => m.map((v) => 1 - v));
+    const scenery =
+      options.scenery > 1
+        ? learnPalette(filtered, width, options.scenery, outside)
+        : Float32Array.of(18, 8, 36);
+    const subject = options.silhouette
+      ? Float32Array.of(247, 230, 51)
+      : learnPalette(filtered, width, Math.max(1, Math.min(63, options.subject)), masks);
+    first = options.scenery;
+    // Unused scenery slots repeat the last colour, so the subject's labels stay put.
+    colors = new Float32Array(3 * first + subject.length);
+    for (let k = 0; k < first; k++) {
+      const o = Math.min(3 * k, scenery.length - 3);
+      colors.set(scenery.subarray(o, o + 3), 3 * k);
+    }
+    colors.set(subject, 3 * first);
+  } else colors = learnPalette(filtered, width, Math.max(2, Math.min(64, settings.bands)));
+
+  const lookups = masks
+    ? [paletteLookup(colors.subarray(0, 3 * first)), paletteLookup(colors.subarray(3 * first))]
+    : [paletteLookup(colors)];
+  let labels = filtered.map((rgb, f) => {
+    const out = new Uint8Array(count);
+    for (let p = 0; p < count; p++) {
+      const inside = masks?.[f][p] ?? 0;
+      out[p] = lookups[inside](rgb[3 * p], rgb[3 * p + 1], rgb[3 * p + 2]) + inside * first;
+    }
+    return out;
+  });
+
+  // Paint large areas first and small details last. The colour that fills most
+  // of the frame's edge becomes the background and needs no shape at all.
+  const area = new Float64Array(colors.length / 3),
+    edge = new Float64Array(area.length);
+  for (const map of labels) {
+    for (const l of map) area[l]++;
+    for (let x = 0; x < width; x++) {
+      edge[map[x]]++;
+      edge[map[count - 1 - x]]++;
+    }
+    for (let y = 0; y < height; y++) {
+      edge[map[y * width]]++;
+      edge[map[(y + 1) * width - 1]]++;
+    }
+  }
+  const slots = Array.from(area, (_, k) => k);
+  const score = (k: number) => edge[k] * 3 + area[k] * 0.15;
+  const sceneryEnd = masks ? first : slots.length;
+  const back = slots.slice(0, sceneryEnd).reduce((a, b) => (score(b) > score(a) ? b : a));
+  const order = slots.sort(
+    (a, b) =>
+      Number(b === back) - Number(a === back) ||
+      Number(a >= sceneryEnd) - Number(b >= sceneryEnd) ||
+      area[b] - area[a],
+  );
+  const rank = new Uint8Array(order.length);
+  order.forEach((k, i) => (rank[k] = i));
+  colors = Float32Array.from(order.flatMap((k) => [...colors.subarray(3 * k, 3 * k + 3)]));
+  labels = labels.map((map) => map.map((l) => rank[l]));
+
+  const frames: SegmentedFrame[] = [];
+  for (const [f, map] of labels.entries()) {
+    const rgb = filtered[f];
+    let back: Flow | undefined;
+    let prior: Uint8Array | null = null;
+    if (f && settings.temporalSmooth > 0) {
+      back = motionField(range[f].imageData, range[f - 1].imageData);
+      prior = followLabels(labels[f - 1], back, width, height, NO_PRIOR);
+    }
+    if (!options.silhouette)
+      smoothLabels(
+        map,
+        rgb,
+        width,
+        height,
+        colors,
+        prior,
+        120 * (1 + settings.preBlur),
+        3000 * settings.temporalSmooth,
+        group,
+      );
+    const byColor = colorEdges(range[f].imageData.data, 4, colors);
+    const byMatte = masks ? fieldEdges(mattes[f], cutoff) : null;
+    const { index, time } = range[f];
+    frames.push({
+      index,
+      time,
+      width,
+      height,
+      labels: map,
+      alphaMask: masks ? masks[f].map((v) => v * 255) : map.map((l) => (l ? 255 : 0)),
+      maxBand: order.length - 1,
+      back,
+      edges:
+        byMatte && group ? (p, q, a, b) => (group(a) === group(b) ? byColor : byMatte)(p, q, a, b) : byColor,
+    });
+    await options.report(f + 1);
+  }
+  const palette: string[] = [];
+  for (let k = 0; k < colors.length; k += 3) palette.push(rgbToHex(colors[k], colors[k + 1], colors[k + 2]));
+  return { frames, palette };
+}
+
+/** Relabels islands smaller than `minArea` to match what surrounds them. */
+function dropSpecks(labels: Uint8Array, width: number, minArea: number) {
+  for (let pass = 0; pass < 2; pass++) {
+    const { ids, count } = connectedComponents(labels, width);
+    const area = new Int32Array(count);
+    for (const id of ids) area[id]++;
+    const target = new Int16Array(count).fill(-1);
+    for (let p = 1; p < ids.length; p++) {
+      const id = ids[p];
+      for (const q of [p % width ? p - 1 : p, p >= width ? p - width : p]) {
+        const other = ids[q];
+        if (other === id) continue;
+        if (area[id] < minArea && area[other] >= area[id] && target[id] < 0) target[id] = labels[q];
+        else if (area[other] < minArea && area[id] >= area[other] && target[other] < 0)
+          target[other] = labels[p];
+      }
+    }
+    for (let p = 0; p < ids.length; p++) if (target[ids[p]] >= 0) labels[p] = target[ids[p]];
+  }
+}
+
+function percentile(histogram: Float64Array, share: number) {
+  const goal = share * histogram.reduce((a, b) => a + b, 0);
+  let sum = 0;
+  for (let v = 0; v < 256; v++) if ((sum += histogram[v]) >= goal) return v;
+  return 255;
+}
 
 function extractRgb(rgba: Uint8ClampedArray, pixelCount: number): Uint8Array {
   const rgb = new Uint8Array(pixelCount * 3);
@@ -664,171 +625,6 @@ function applyMotionAwareTemporalRgb(
   return { asFloat, asU8 };
 }
 
-/** Perceptual weighted RGB squared distance (Redmean approximation). */
-function perceptualDistSq(r1: number, g1: number, b1: number, r2: number, g2: number, b2: number): number {
-  const rMean = (r1 + r2) * 0.5;
-  const dr = r1 - r2;
-  const dg = g1 - g2;
-  const db = b1 - b2;
-  return (2 + rMean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rMean) / 256) * db * db;
-}
-
-function nearestCentroid(r: number, g: number, b: number, centroids: Float32Array): number {
-  const K = centroids.length / 3;
-  let best = 0;
-  let bestDist = Infinity;
-  for (let c = 0; c < K; c++) {
-    const o = c * 3;
-    const d = perceptualDistSq(r, g, b, centroids[o], centroids[o + 1], centroids[o + 2]);
-    if (d < bestDist) {
-      bestDist = d;
-      best = c;
-    }
-  }
-  return best;
-}
-
-/**
- * Deterministic K-Means++ palette learning across all frames of a clip.
- * Produces rock-solid, vibrant flat graphic colors that never flicker between frames.
- */
-export function fitGlobalKMeansPalette(
-  rgbFrames: Uint8Array[],
-  K: number,
-  optionalMasks?: Uint8Array[],
-): Float32Array {
-  const maxSamples = Math.max(6000, 500*K);
-  const totalPixels = rgbFrames.reduce((sum, f) => sum + f.length / 3, 0);
-  const stride = Math.max(1, Math.floor(totalPixels / maxSamples));
-
-  const samples: number[] = [];
-  for (let fi = 0; fi < rgbFrames.length; fi++) {
-    const rgb = rgbFrames[fi];
-    const mask = optionalMasks?.[fi];
-    const pixCount = rgb.length / 3;
-    for (let p = (fi*7919) % stride; p < pixCount; p += stride) {
-      if (mask && mask[p] === 0) continue;
-      const o = p * 3;
-      samples.push(rgb[o], rgb[o + 1], rgb[o + 2]);
-    }
-  }
-
-  const sampleCount = samples.length / 3;
-  const centroids = new Float32Array(K * 3);
-  if (sampleCount === 0) return centroids;
-
-  // Deterministic K-Means++ initialization (pick darkest/median seed, then farthest points)
-  centroids[0] = samples[0];
-  centroids[1] = samples[1];
-  centroids[2] = samples[2];
-
-  const minDists = new Float64Array(sampleCount).fill(Infinity);
-  for (let c = 1; c < K; c++) {
-    const prevO = (c - 1) * 3;
-    const pr = centroids[prevO];
-    const pg = centroids[prevO + 1];
-    const pb = centroids[prevO + 2];
-
-    let farthestIdx = 0;
-    let farthestDist = -1;
-
-    for (let s = 0; s < sampleCount; s++) {
-      const so = s * 3;
-      const d = perceptualDistSq(samples[so], samples[so + 1], samples[so + 2], pr, pg, pb);
-      if (d < minDists[s]) minDists[s] = d;
-      if (minDists[s] > farthestDist) {
-        farthestDist = minDists[s];
-        farthestIdx = s;
-      }
-    }
-
-    centroids[c * 3] = samples[farthestIdx * 3];
-    centroids[c * 3 + 1] = samples[farthestIdx * 3 + 1];
-    centroids[c * 3 + 2] = samples[farthestIdx * 3 + 2];
-  }
-
-  // 12 Lloyd iterations
-  const sums = new Float64Array(K * 3);
-  const counts = new Int32Array(K);
-
-  for (let iter = 0; iter < 12; iter++) {
-    sums.fill(0);
-    counts.fill(0);
-
-    for (let s = 0; s < sampleCount; s++) {
-      const so = s * 3;
-      const r = samples[so];
-      const g = samples[so + 1];
-      const b = samples[so + 2];
-      const best = nearestCentroid(r, g, b, centroids);
-      sums[best * 3] += r;
-      sums[best * 3 + 1] += g;
-      sums[best * 3 + 2] += b;
-      counts[best]++;
-    }
-
-    let maxShift = 0;
-    for (let c = 0; c < K; c++) {
-      if (counts[c] === 0) continue;
-      const inv = 1 / counts[c];
-      const nr = sums[c * 3] * inv;
-      const ng = sums[c * 3 + 1] * inv;
-      const nb = sums[c * 3 + 2] * inv;
-      const shift = Math.abs(nr - centroids[c * 3]) + Math.abs(ng - centroids[c * 3 + 1]) + Math.abs(nb - centroids[c * 3 + 2]);
-      if (shift > maxShift) maxShift = shift;
-      centroids[c * 3] = nr;
-      centroids[c * 3 + 1] = ng;
-      centroids[c * 3 + 2] = nb;
-    }
-
-    if (maxShift < 0.5) break;
-  }
-
-  return centroids;
-}
-
-function rgbToHex(r: number, g: number, b: number): string {
-  return (
-    '#' +
-    [r, g, b]
-      .map((v) => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0'))
-      .join('')
-  );
-}
-
-// ============================================================================
-// Classic Utilities
-// ============================================================================
-
-function extractAlphaFromAiOutput(output: unknown, targetW: number, targetH: number): Uint8Array {
-  const item = Array.isArray(output) ? output[0] : output;
-  const img = (item && typeof item === 'object' && 'mask' in item ? (item as { mask: unknown }).mask : item) as {
-    data?: Uint8Array | Uint8ClampedArray;
-    width?: number;
-    height?: number;
-    channels?: number;
-  };
-
-  if (!img?.data || !img.width || !img.height) {
-    throw Error('The AI model returned no usable mask. Try another model or the Faithful preset.');
-  }
-
-  const srcW = img.width;
-  const srcH = img.height;
-  const channels = img.channels ?? Math.round(img.data.length / (srcW * srcH));
-  const out = new Uint8Array(targetW * targetH);
-
-  for (let y = 0; y < targetH; y++) {
-    const sy = Math.min(srcH - 1, Math.floor((y / targetH) * srcH));
-    for (let x = 0; x < targetW; x++) {
-      const sx = Math.min(srcW - 1, Math.floor((x / targetW) * srcW));
-      const idx = (sy * srcW + sx) * channels;
-      out[y * targetW + x] = channels >= 4 ? img.data[idx + 3] : img.data[idx];
-    }
-  }
-  return out;
-}
-
 export function computeLuminance(rgba: Uint8ClampedArray, pixelCount: number): Uint8Array {
   const out = new Uint8Array(pixelCount);
   for (let i = 0; i < pixelCount; i++) {
@@ -838,11 +634,10 @@ export function computeLuminance(rgba: Uint8ClampedArray, pixelCount: number): U
   return out;
 }
 
-export function otsuThreshold(gray: Uint8Array): number {
-  const hist = new Int32Array(256);
-  for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
-
-  const total = gray.length;
+/** Best cutoff between dark and light for a 256-bin histogram. */
+export function otsuThreshold(hist: ArrayLike<number>): number {
+  let total = 0;
+  for (let t = 0; t < 256; t++) total += hist[t];
   let sum = 0;
   for (let t = 0; t < 256; t++) sum += t * hist[t];
 
@@ -907,11 +702,7 @@ function boxBlurGray(src: Uint8Array, w: number, h: number, radius: number): Uin
   return dst;
 }
 
-function applyTemporalEma(
-  current: Uint8Array,
-  prev: Float32Array | null,
-  alpha: number,
-): Float32Array {
+function applyTemporalEma(current: Uint8Array, prev: Float32Array | null, alpha: number): Float32Array {
   const out = new Float32Array(current.length);
   const a = Math.max(0, Math.min(0.85, alpha));
   if (!prev || a === 0) {
@@ -923,32 +714,6 @@ function applyTemporalEma(
     out[i] = current[i] * keep + prev[i] * a;
   }
   return out;
-}
-
-function computePercentiles(arr: Float32Array, pLow: number, pHigh: number): { low: number; high: number } {
-  const hist = new Int32Array(256);
-  for (let i = 0; i < arr.length; i++) {
-    const v = Math.max(0, Math.min(255, Math.round(arr[i])));
-    hist[v]++;
-  }
-  const lowTarget = arr.length * pLow;
-  const highTarget = arr.length * pHigh;
-  let acc = 0;
-  let low = 0;
-  let high = 255;
-  let foundLow = false;
-  for (let i = 0; i < 256; i++) {
-    acc += hist[i];
-    if (!foundLow && acc >= lowTarget) {
-      low = i;
-      foundLow = true;
-    }
-    if (acc >= highTarget) {
-      high = i;
-      break;
-    }
-  }
-  return { low, high };
 }
 
 function estimateBorderBackground(img: ImageData): [number, number, number] {
@@ -973,37 +738,4 @@ function estimateBorderBackground(img: ImageData): [number, number, number] {
     sample(width - 1, y);
   }
   return [r / count, g / count, b / count];
-}
-
-/**
- * Gentle despeckle: only flips 1-pixel isolated noise specks (where 0 or 1 of the 8 neighbors
- * share the center pixel's label), preserving thin details like ears, tails, and wheels!
- */
-function despeckleLabels(labels: Uint8Array, w: number, h: number): Uint8Array {
-  const out = new Uint8Array(labels);
-  const counts = new Uint8Array(64);
-  for (let y = 1; y < h - 1; y++) {
-    for (let x = 1; x < w - 1; x++) {
-      counts.fill(0);
-      const center = labels[y * w + x];
-      let bestLabel = center;
-      let bestCount = 0;
-      for (let dy = -1; dy <= 1; dy++) {
-        const row = (y + dy) * w;
-        for (let dx = -1; dx <= 1; dx++) {
-          const l = labels[row + x + dx];
-          const c = ++counts[l];
-          if (c > bestCount) {
-            bestCount = c;
-            bestLabel = l;
-          }
-        }
-      }
-      // Only eliminate isolated 1-2px specks (center + at most 1 neighbor = count <= 2)
-      if (counts[center] <= 2) {
-        out[y * w + x] = bestLabel;
-      }
-    }
-  }
-  return out;
 }

@@ -1,0 +1,66 @@
+{
+ "v1": "OUZWMSAAGADiBAEDECAw/4BAAP8AAwEDAQEEAgIkAAAgIwARAgQGBgAICAAABwIHAwEBEAAHEAADIQECAAIAAgACADECAgACAAIAAgACCAMBARAABxAAAyEBAAAAAAAAAAAxAgIAAgACAAIAAgkEAQEIAAgABxA=",
+ "gz1": "OUZHWh+LCAAAAAAAAApNirENgDAMBP9tKzFd6CiDYABS0lExAvMwK4sEJEDKX3PS/bofJWPAZdSUl3puqFAqaSIzkCf0YiHAHYgSlUyICTpS8FLkN/Em41uTOyMd/hxuUZAcgHcAAAA=",
+ "points": [
+  [
+   [
+    [2, 2],
+    [20, 2],
+    [20, 18],
+    [2, 18]
+   ],
+   [
+    [6, 6],
+    [6, 10],
+    [10, 10],
+    [10, 6]
+   ],
+   [
+    [1, 1],
+    [9, 1],
+    [5, 9]
+   ]
+  ],
+  [
+   [
+    [3, 2],
+    [21, 2],
+    [21, 18],
+    [3, 18]
+   ],
+   [
+    [7, 6],
+    [7, 10],
+    [11, 10],
+    [11, 6]
+   ],
+   [
+    [1, 1],
+    [9, 1],
+    [5, 9]
+   ]
+  ],
+  [
+   [
+    [3, 2],
+    [21, 2],
+    [21, 18],
+    [3, 18]
+   ],
+   [
+    [8, 6],
+    [8, 10],
+    [12, 10],
+    [12, 6]
+   ],
+   [
+    [1, 1],
+    [5, 1],
+    [9, 1],
+    [5, 9]
+   ]
+  ]
+ ],
+ "v2": "OUZWMiAAGADiBAEDECAw/4BAAP8AAwEDAQEEAgIkAAAgIwARAgQGBgAICAAABwIHAwEBEAAHEAADIQECAAIAAgACADECAgACAAIAAgACCAMBARAABxAAAwEBAAAxAgIAAgACAAIAAgkEAQEIAAgABxA=",
+ "gz2": "OUZHWh+LCAAAAAAAAApNybENgDAMRNE720pMFzrKIDIA0NFRMQLzMCuLBCQEQr/50lu2fc7ocBo15bEeKyqUSppIAfKAViwEuANRopIJMUF7Cp4meU/8YxJ/aIx0+E0XWeM7wHEAAAA="
+}

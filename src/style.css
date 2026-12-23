@@ -95,6 +95,17 @@ body {
   }
 }
 
+/* On wide screens the settings scroll on their own, so playback stays in view. */
+@media (min-width: 961px) {
+  #app {
+    grid-template-rows: auto minmax(0, 1fr);
+    height: 100vh;
+  }
+  .workspace {
+    min-height: 0;
+  }
+}
+
 /* Sidebar */
 .sidebar {
   background: var(--panel);
@@ -416,6 +427,15 @@ input[type='range'] {
   justify-content: center;
   gap: 10px;
   z-index: 10;
+}
+
+/* Keeps the last result visible and playing while a new one is on its way. */
+.progress-overlay.compact {
+  inset: auto 12px 12px auto;
+  width: min(320px, calc(100% - 24px));
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
 }
 
 .progress-overlay.hidden {
